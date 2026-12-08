@@ -1,7 +1,9 @@
-import { containerTest } from "@internal/testcontainers";
+import { containerTest, postgresTest } from "@internal/testcontainers";
 import type { ApiKeyCapabilityCatalogue } from "@trigger.dev/plugins";
 import { expect, vi } from "vitest";
 import { ApiKeysPresenter } from "~/presenters/v3/ApiKeysPresenter.server";
+import { rootKeyInjectionReadiness } from "~/presenters/v3/rootKeyInjectionReadiness.server";
+import { FEATURE_FLAG } from "~/v3/featureFlags";
 import {
   createRuntimeEnvironment,
   createTestOrgProjectWithMember,
@@ -10,6 +12,46 @@ import {
 } from "./fixtures/environmentVariablesFixtures";
 
 vi.setConfig({ testTimeout: 60_000 });
+
+postgresTest(
+  "project readiness discloses only deployments readable in their own environment",
+  async ({ prisma }) => {
+    const { organization, project } = await createTestOrgProjectWithMember(prisma);
+    const scope = { organizationId: organization.id, projectId: project.id };
+    const production = await createRuntimeEnvironment(prisma, { ...scope, type: "PRODUCTION" });
+    const staging = await createRuntimeEnvironment(prisma, { ...scope, type: "STAGING" });
+    await prisma.workerDeployment.create({
+      data: {
+        environmentId: staging.id,
+        projectId: project.id,
+        contentHash: "hash",
+        friendlyId: uniqueId("deployment"),
+        shortCode: "stg",
+        version: "20261207.1",
+        cliVersion: "4.8.8",
+        promotions: { create: { environmentId: staging.id, label: "current" } },
+      },
+    });
+    const check = (readableEnv: string) =>
+      rootKeyInjectionReadiness(prisma, production, project.id, {
+        can: (action, resource) =>
+          !Array.isArray(resource) &&
+          action === "read" &&
+          resource.type === "deployments" &&
+          resource.envType === readableEnv,
+        canSuper: () => false,
+      });
+    expect(await check("PRODUCTION")).toEqual({
+      blocked: true,
+      message:
+        "An active deployment was built with an older CLI. Promote a deployment built with v4.8.9 or later.",
+    });
+    expect(await check("STAGING")).toMatchObject({
+      blocked: true,
+      message: expect.stringContaining(`20261207.1 (${staging.slug}) was built with CLI v4.8.8`),
+    });
+  }
+);
 
 containerTest("binds API key reads to the organization in the route", async ({ prisma }) => {
   const first = await createTestOrgProjectWithMember(prisma);
@@ -31,6 +73,118 @@ containerTest("binds API key reads to the organization in the route", async ({ p
     })
   ).rejects.toThrow("Environment not found");
 });
+
+postgresTest(
+  "uses the org override before the global flag for a preview branch’s inherited setting",
+  async ({ prisma }) => {
+    const { organization, project, user } = await createTestOrgProjectWithMember(prisma);
+    const scope = { projectId: project.id, organizationId: organization.id };
+    const parent = await createRuntimeEnvironment(prisma, { ...scope, type: "PREVIEW" });
+    const branch = await createRuntimeEnvironment(prisma, { ...scope, type: "PREVIEW" });
+    await prisma.runtimeEnvironment.update({
+      where: { id: branch.id },
+      data: { parentEnvironmentId: parent.id },
+    });
+    await prisma.runtimeEnvironment.update({
+      where: { id: parent.id },
+      data: { rootKeyInjectionDisabledAt: new Date() },
+    });
+
+    const presenter = new ApiKeysPresenter(prisma);
+    const load = () =>
+      presenter.call({
+        userId: user.id,
+        organizationSlug: organization.slug,
+        projectSlug: project.slug,
+        environmentSlug: branch.slug,
+      });
+
+    expect((await load()).rootKeyInjection).toBeNull();
+
+    await prisma.featureFlag.create({
+      data: { key: FEATURE_FLAG.rootKeyInjectionSettings, value: true },
+    });
+    expect((await load()).rootKeyInjection).toEqual({
+      disabled: true,
+      projectWide: false,
+      inherited: true,
+    });
+
+    await prisma.organization.update({
+      where: { id: organization.id },
+      data: { featureFlags: { [FEATURE_FLAG.rootKeyInjectionSettings]: false } },
+    });
+    expect((await load()).rootKeyInjection).toBeNull();
+
+    await prisma.featureFlag.update({
+      where: { key: FEATURE_FLAG.rootKeyInjectionSettings },
+      data: { value: false },
+    });
+    await prisma.organization.update({
+      where: { id: organization.id },
+      data: { featureFlags: { [FEATURE_FLAG.rootKeyInjectionSettings]: true } },
+    });
+    expect((await load()).rootKeyInjection).toEqual({
+      disabled: true,
+      projectWide: false,
+      inherited: true,
+    });
+  }
+);
+
+postgresTest(
+  "keeps Development settings per member unless the project disables injection",
+  async ({ prisma }) => {
+    const { organization, project, orgMember } = await createTestOrgProjectWithMember(prisma);
+    const teammate = await prisma.orgMember.create({
+      data: {
+        organizationId: organization.id,
+        userId: (await createTestUser(prisma)).id,
+        role: "MEMBER",
+      },
+    });
+    await prisma.organization.update({
+      where: { id: organization.id },
+      data: { featureFlags: { [FEATURE_FLAG.rootKeyInjectionSettings]: true } },
+    });
+
+    const devFor = (orgMemberId: string) =>
+      createRuntimeEnvironment(prisma, {
+        projectId: project.id,
+        organizationId: organization.id,
+        type: "DEVELOPMENT",
+        orgMemberId,
+      });
+    const ownerDev = await devFor(orgMember.id);
+    const teammateDev = await devFor(teammate.id);
+    const load = async (userId: string, environmentSlug: string) =>
+      (
+        await new ApiKeysPresenter(prisma).call({
+          userId,
+          environmentSlug,
+          organizationSlug: organization.slug,
+          projectSlug: project.slug,
+        })
+      ).rootKeyInjection;
+
+    await prisma.runtimeEnvironment.update({
+      where: { id: ownerDev.id },
+      data: { rootKeyInjectionDisabledAt: new Date() },
+    });
+    expect((await load(orgMember.userId, ownerDev.slug))?.disabled).toBe(true);
+    expect((await load(teammate.userId, teammateDev.slug))?.disabled).toBe(false);
+
+    await prisma.project.update({
+      where: { id: project.id },
+      data: { rootKeyInjectionDisabledAt: new Date() },
+    });
+    expect(await load(teammate.userId, teammateDev.slug)).toEqual({
+      disabled: true,
+      projectWide: true,
+      inherited: false,
+    });
+  }
+);
 
 containerTest(
   "describes stored full, catalogued, and unknown policies without exposing scopes",
@@ -223,6 +377,7 @@ containerTest(
     expect(result.rootApiKey).toEqual({
       id: environment.id,
       name: "Root API key",
+      isLegacyFormat: true,
       obfuscated: "tr_prod_••••••••xQ9Z",
     });
     expect(result.apiKeys).toHaveLength(1);
@@ -260,6 +415,7 @@ containerTest(
     expect(result.rootApiKey).toEqual({
       id: environment.id,
       name: "Root API key",
+      isLegacyFormat: true,
       obfuscated: "tr_prod_••••••••aB3c",
     });
     expect(JSON.stringify(result)).not.toContain(environment.apiKey);

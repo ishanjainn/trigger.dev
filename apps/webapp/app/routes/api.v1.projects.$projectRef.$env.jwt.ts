@@ -32,6 +32,7 @@ import {
 import {
   publicTokenSecret,
   publicTokenSubject,
+  sourceOrganizationAccessTokens,
   sourcePersonalAccessTokens,
 } from "~/services/publicTokenSubject.server";
 
@@ -140,7 +141,8 @@ export async function action({ request, params }: ActionFunctionArgs) {
       if (denied) return denied;
     }
 
-    const parsedBody = RequestBodySchema.safeParse(await request.json());
+    // A body that isn't JSON fails the schema check (4xx) instead of throwing (500).
+    const parsedBody = RequestBodySchema.safeParse(await request.json().catch(() => undefined));
 
     if (!parsedBody.success) {
       return json(
@@ -208,6 +210,12 @@ export async function action({ request, params }: ActionFunctionArgs) {
         ? authenticationResult.result.tokenId
         : undefined;
 
+    // A JWT from an organization access token names that token instead, also checked on every use.
+    const sourceOatId =
+      authenticationResult.type === "organizationAccessToken"
+        ? authenticationResult.result.tokenId
+        : undefined;
+
     const nowSec = Math.floor(Date.now() / 1000);
     const expiry = validateJwtExpiration(parsedBody.data.expirationTime, nowSec);
     if (expiry.error !== undefined) {
@@ -252,7 +260,9 @@ export async function action({ request, params }: ActionFunctionArgs) {
               }),
             },
           }
-        : {}),
+        : sourceOatId
+          ? { act: { oat: sourceOrganizationAccessTokens.encode(sourceOatId) } }
+          : {}),
     };
 
     const jwt = await internal_generateJWT({

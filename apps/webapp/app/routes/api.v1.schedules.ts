@@ -23,7 +23,7 @@ const SearchParamsSchema = z.object({
 export async function action({ request }: ActionFunctionArgs) {
   // Ensure this is a POST request
   if (request.method.toUpperCase() !== "POST") {
-    return { status: 405, body: "Method Not Allowed" };
+    return json({ error: "Method Not Allowed" }, { status: 405 });
   }
 
   // Authenticate the request
@@ -38,7 +38,8 @@ export async function action({ request }: ActionFunctionArgs) {
   }
   const authenticationResult = authResult.authentication;
 
-  const rawBody = await request.json();
+  // A body that isn't JSON fails the schema check (4xx) instead of throwing (500).
+  const rawBody = await request.json().catch(() => undefined);
 
   const body = CreateScheduleOptions.safeParse(rawBody);
 

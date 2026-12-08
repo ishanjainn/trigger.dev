@@ -11,6 +11,8 @@ export default {
         // Browser helpers a skill loads into a page, not imported.
         ".claude/skills/**/*.js",
         "docker/scripts/distrust-cas.cjs",
+        "docker/scripts/migration-lock.mjs",
+        "docker/runner/*.cjs",
         "vitest.internal.config.ts",
         "vitest.internal-reports.config.mjs",
       ],
@@ -64,7 +66,8 @@ export default {
       ignoreDependencies: ["ts-proto"],
     },
     "internal-packages/run-engine": {
-      entry: ["harness/**/*.ts"],
+      // dequeueOnceProcess runs as a child process from a test, not as an import.
+      entry: ["harness/**/*.ts", "src/engine/tests/helpers/dequeueOnceProcess.ts"],
     },
     "internal-packages/run-ops-database": {
       ignoreDependencies: ["@prisma/client", "prisma"],

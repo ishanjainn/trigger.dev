@@ -8,6 +8,8 @@ import { isApiKeyInGraceWindow, presentedBearerToken } from "~/services/apiKeyGr
 import { validateJwtExpiration } from "~/services/jwtExpiration.server";
 import { logger } from "~/services/logger.server";
 import { publicTokenSubject } from "~/services/publicTokenSubject.server";
+import { sourceApiKeyClaimFor } from "~/services/publicAccessTokenResponse.server";
+import { quarantinedSubjectRefusal } from "~/services/quarantinedApiKey.server";
 
 const RequestBodySchema = z.object({
   claims: z
@@ -35,6 +37,13 @@ export async function action({ request }: LoaderFunctionArgs) {
       return json({ error: "Invalid or Missing API key" }, { status: 401 });
     }
 
+    // A quarantined key is also in its grace window, so it's told why first: a token it mints
+    // would outlive the quarantine.
+    const quarantined = quarantinedSubjectRefusal(authenticationResult.subject, request);
+    if (quarantined) {
+      return json({ error: quarantined }, { status: 401 });
+    }
+
     // A revoked key still authenticates through the grace window (by design,
     // for zero-downtime rotation). It must not mint new JWTs: those are signed
     // with the *replacement* key (see below), so a token minted in the grace
@@ -52,7 +61,8 @@ export async function action({ request }: LoaderFunctionArgs) {
       return json({ error: "Invalid or Missing API key" }, { status: 401 });
     }
 
-    const parsedBody = RequestBodySchema.safeParse(await request.json());
+    // A body that isn't JSON fails the schema check (4xx) instead of throwing (500).
+    const parsedBody = RequestBodySchema.safeParse(await request.json().catch(() => undefined));
 
     if (!parsedBody.success) {
       return json(
@@ -88,6 +98,7 @@ export async function action({ request }: LoaderFunctionArgs) {
       sub: publicTokenSubject(authenticationResult.environment.id),
       pub: true,
       ...(requestedScopes.length > 0 ? { scopes: requestedScopes } : {}),
+      ...sourceApiKeyClaimFor(authenticationResult.subject),
     };
 
     // Sign with the environment's current canonical signing key (the parent

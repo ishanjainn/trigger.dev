@@ -126,7 +126,15 @@ export type RunEngineOptions = {
     shardCount?: number;
     masterQueueConsumersDisabled?: boolean;
     processWorkerQueueDebounceMs?: number;
-    masterQueueConsumersIntervalMs?: number;
+    /** Per-script run queue metrics, tagged by caller path. Off by default. */
+    scriptMetricsEnabled?: boolean;
+    /**
+     * A function is read before every sweep, so the interval can change at runtime: a number
+     * overrides it, undefined uses masterQueueConsumersIntervalFallbackMs.
+     */
+    masterQueueConsumersIntervalMs?: number | (() => number | undefined);
+    /** The configured interval: used when the function returns undefined or fails before a good read. */
+    masterQueueConsumersIntervalFallbackMs?: number;
     masterQueueCooloffPeriodMs?: number;
     masterQueueCooloffCountThreshold?: number;
     masterQueueConsumerDequeueCount?: number;
@@ -184,6 +192,27 @@ export type RunEngineOptions = {
       scanJitterInMs?: number;
       processMarkedJitterInMs?: number;
       scanCount?: number;
+      /**
+       * Read on every sweep. When it returns true, the sweeper also requeues stranded runs: QUEUED
+       * runs holding a slot on no queue. Off when omitted or false; the sweeper then only releases
+       * the slots of finished runs.
+       */
+      strandedRunReclaimEnabled?: () => boolean;
+      /** A QUEUED run holding a slot on no queue is requeued once its snapshot is this old. Default 10 min. */
+      strandedRunMinAgeMs?: number;
+      /** ...and only after it is still stranded this long after the sweeper first saw it. Default 2 min. */
+      strandedRunConfirmMs?: number;
+      /**
+       * Most stranded-run checks per sweep (each is a snapshot read plus a worker-queue scan). When a
+       * sweep has more candidates, each is checked with probability budget / candidates, so the
+       * rest wait for a later sweep and none is skipped every time. Default 1,000.
+       */
+      strandedRunMaxChecksPerSweep?: number;
+      /**
+       * @internal Source of randomness for sampling stranded-run candidates, in [0, 1). Defaults to
+       * Math.random; tests pass a seeded generator.
+       */
+      strandedRunSampleRandom?: () => number;
     };
     /** TTL system options for automatic run expiration */
     ttlSystem?: {
@@ -340,6 +369,8 @@ export type RunEngineOptions = {
   heartbeatTimeoutsMs?: Partial<HeartbeatTimeouts>;
   repairSnapshotTimeoutMs?: number;
   treatProductionExecutionStallsAsOOM?: boolean;
+  /** Keeps microVM-lane runs out of `treatProductionExecutionStallsAsOOM`. */
+  microVmExecutionStallsAsOOMDisabled?: boolean;
   suspendedHeartbeatRetriesConfig?: {
     maxCount?: number;
     maxDelayMs?: number;

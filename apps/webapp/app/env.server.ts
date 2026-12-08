@@ -311,6 +311,8 @@ const EnvironmentSchema = z
     ALERTS_ENABLED: z.string().default("false"),
     // Gates the create-org management API endpoint (default off).
     ORG_CREATION_API_ENABLED: z.string().default("0"),
+    // "1" issues new API keys, PATs and OATs in the checksummed v2 format (default off).
+    API_KEY_FORMAT_V2: z.string().default("0"),
     // "1" gives admins/impersonators an everywhere-preview (default off),
     // separate from the per-org rollout flag above.
     DASHBOARD_AGENT_ADMIN_PREVIEW: z.string().default("0"),
@@ -1611,6 +1613,9 @@ const EnvironmentSchema = z
     // Off by default. Enable on a single service (e.g. the engine worker) so only one
     // instance reports worker queue length, rather than every replica.
     RUN_ENGINE_WORKER_QUEUE_OBSERVER_ENABLED: z.string().default("0"),
+    // Per-script run queue metrics (runqueue.script.*, runqueue.dequeue.wait). Wraps every
+    // run queue Lua call, so it is off unless enabled.
+    RUN_ENGINE_RUN_QUEUE_SCRIPT_METRICS_ENABLED: z.string().default("0"),
     RUN_ENGINE_WORKER_QUEUE_OBSERVER_INTERVAL_MS: z.coerce.number().int().default(30_000),
     // Comma-separated cloud providers to exclude from worker queue length observation.
     RUN_ENGINE_WORKER_QUEUE_OBSERVER_EXCLUDED_CLOUD_PROVIDERS: z.string().default("digitalocean"),
@@ -1623,6 +1628,8 @@ const EnvironmentSchema = z
     RUN_ENGINE_CONCURRENCY_SWEEPER_PROCESS_MARKED_JITTER_IN_MS: z.coerce.number().int().optional(),
     // Blank or 0 means the engine default of 1000; clamped to 1..10000 in RunQueue.
     RUN_ENGINE_CONCURRENCY_SWEEPER_SCAN_COUNT: OptionalLimitEnv,
+    /** Fallback for the strandedRunReclaimEnabled global flag. Off unless "1". */
+    RUN_ENGINE_STRANDED_RUN_RECLAIM_ENABLED: z.string().default("0"),
 
     // TTL System settings for automatic run expiration
     RUN_ENGINE_TTL_SYSTEM_DISABLED: BoolEnv.default(false),
@@ -1918,6 +1925,8 @@ const EnvironmentSchema = z
       .max(10_000)
       .default(50),
     RUN_ENGINE_TREAT_PRODUCTION_EXECUTION_STALLS_AS_OOM: z.string().default("0"),
+    // The microVM lane reports its OOM kills, so its stalls need not be guessed to be one.
+    RUN_ENGINE_MICROVM_EXECUTION_STALLS_AS_OOM_DISABLED: z.string().default("0"),
     // Fallback for the deploymentStatusMode global flag: how dequeue treats a run whose
     // deployment hasn't finished deploying (off, shadow = log and count only, enforce).
     RUN_ENGINE_DEPLOYMENT_STATUS_MODE: z.enum(["off", "shadow", "enforce"]).default("shadow"),

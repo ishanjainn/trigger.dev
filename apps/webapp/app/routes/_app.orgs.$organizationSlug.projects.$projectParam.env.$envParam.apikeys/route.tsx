@@ -79,14 +79,18 @@ import {
   apiKeyCreator,
   editableApiKey,
   RevokeApiKeyButton,
+  RevokePreviousRootApiKeyButton,
   ROOT_API_KEY_PARAM,
 } from "./ApiKeyActions";
-import { apiKeyStatus, ApiKeyStatusCombo } from "./ApiKeyStatus";
+import { apiKeyStatus, ApiKeyStatusCombo, QuarantinedStatus } from "./ApiKeyStatus";
 import { ApiKeyAllowedIps, ApiKeyLastUsed, EditApiKeyIpRangesButton } from "./ApiKeyIpRanges";
 import { ApiKeyNameCell, EditApiKeyNoteButton } from "./ApiKeyNote";
 import { apiKeysAction, canManageOrganizationPresets } from "./apiKeysAction.server";
 import { EditApiKeyAccessDialog, type EditableApiKey } from "./EditApiKeyAccessDialog";
 import { NewApiKeyDialog } from "./NewApiKeyDialog";
+import { $replica } from "~/db.server";
+import { rootKeyInjectionReadiness } from "~/presenters/v3/rootKeyInjectionReadiness.server";
+import { RootKeyInjectionBanner } from "./RootKeyInjectionBanner";
 
 export type { ApiKeyActionData } from "./apiKeysAction.server";
 
@@ -132,6 +136,29 @@ export const loader = dashboardLoader(
         envType: data.environment.type,
       });
 
+      const policy = canReadApiKeys ? data.rootKeyInjection : null;
+      const isProduction = data.environment.type === "PRODUCTION";
+      const canChange =
+        canWriteApiKeys &&
+        !isImpersonating &&
+        !policy?.inherited &&
+        (isProduction ? ability.can("manage", { type: "project" }) : !policy?.projectWide);
+      const rootKeyInjection =
+        policy && (policy.disabled || canChange)
+          ? {
+              ...policy,
+              canChange,
+              readiness: !policy.disabled
+                ? await rootKeyInjectionReadiness(
+                    $replica,
+                    data.environment,
+                    data.environment.project.id,
+                    ability
+                  )
+                : null,
+            }
+          : null;
+
       // "View history" and each key's "View activity": shown where the org has the audit log,
       // enabled for roles that can read it.
       const auditLog =
@@ -149,12 +176,15 @@ export const loader = dashboardLoader(
               auditLogCredential: rootKeyReference(data.rootApiKey.id, data.rootApiKey.obfuscated),
             }
           : null,
+        quarantinedRootApiKeys: canReadApiKeys ? data.quarantinedRootApiKeys : [],
         hasCreatedApiKey: canReadApiKeys && data.hasCreatedApiKey,
         apiKeys: canReadApiKeys ? data.apiKeys : [],
         presets: canReadApiKeys ? data.presets : [],
         capabilityCatalogue: canReadApiKeys ? data.capabilityCatalogue : null,
         canReadApiKeys,
         canWriteApiKeys,
+        rootKeyInjection,
+        runTokensConfigured: Boolean(env.RUN_TOKEN_ISSUER_URL),
         canManagePresets:
           canWriteApiKeys &&
           (await canManageOrganizationPresets(request, user.id, context.organizationId)),
@@ -180,6 +210,7 @@ export const action = apiKeysAction;
 export type ApiKeysOutletContext = {
   apiKeys: ApiKeysData["apiKeys"];
   rootApiKey: ApiKeysData["rootApiKey"];
+  quarantinedRootApiKeys: ApiKeysData["quarantinedRootApiKeys"];
   environment: ApiKeysData["environment"];
   environmentLabel: React.ComponentProps<typeof EnvironmentCombo>["environment"];
   availableTasks: string[];
@@ -207,6 +238,9 @@ export default function Page() {
   const {
     environment,
     rootApiKey,
+    rootKeyInjection,
+    runTokensConfigured,
+    quarantinedRootApiKeys,
     apiKeys,
     hasCreatedApiKey,
     canReadApiKeys,
@@ -279,6 +313,7 @@ export default function Page() {
   const outletContext: ApiKeysOutletContext = {
     apiKeys,
     rootApiKey,
+    quarantinedRootApiKeys,
     environment,
     environmentLabel: apiKeyEnvironmentLabel,
     availableTasks,
@@ -351,6 +386,22 @@ export default function Page() {
               {/* Like the Tasks page: the table fills the rest of the panel and scrolls both ways, so
                   its horizontal scrollbar sits at the bottom of the page even when it has few rows. */}
               <div className="flex h-full min-w-0 flex-col overflow-hidden">
+                {rootKeyInjection && (
+                  <RootKeyInjectionBanner
+                    key={`${rootKeyInjection.disabled}:${rootKeyInjection.projectWide}`}
+                    readiness={rootKeyInjection.readiness}
+                    projectWide={rootKeyInjection.projectWide}
+                    disabled={rootKeyInjection.disabled}
+                    canChange={rootKeyInjection.canChange}
+                    disabledReason={
+                      !rootKeyInjection.disabled && !runTokensConfigured
+                        ? "Run tokens aren't configured."
+                        : undefined
+                    }
+                    environment={apiKeyEnvironmentLabel}
+                    actionPath={`${listPath}${location.search}`}
+                  />
+                )}
                 {/* The dialog wraps both triggers so it stays mounted when creating the first key swaps
                     the empty state for the table: the new key is only shown once, in this dialog. */}
                 <NewApiKeyDialog
@@ -402,7 +453,9 @@ export default function Page() {
                               >
                                 <div className="flex items-center gap-1.5">
                                   {rootApiKey.name}
-                                  <LegacyBadge tooltip="Replace with API keys you can revoke one at a time." />
+                                  {rootApiKey.isLegacyFormat ? (
+                                    <LegacyBadge tooltip="Replace with API keys you can revoke one at a time." />
+                                  ) : null}
                                 </div>
                               </TableCell>
                               {isShowingInspector ? null : (
@@ -451,7 +504,7 @@ export default function Page() {
                                 to={rowPath(ROOT_API_KEY_PARAM)}
                                 isSelected={isRootSelected}
                               >
-                                –
+                                <NotTracked />
                               </TableCell>
                               <TableCell
                                 to={rowPath(ROOT_API_KEY_PARAM)}
@@ -496,20 +549,102 @@ export default function Page() {
                             </TableRow>
                           ) : null}
 
+                          {quarantinedRootApiKeys.map((previous) => (
+                            <TableRow key={previous.id} isSelected={isRootSelected}>
+                              <TableCell
+                                to={rowPath(ROOT_API_KEY_PARAM)}
+                                isSelected={isRootSelected}
+                                isTabbableCell
+                              >
+                                Previous root API key
+                              </TableCell>
+                              {isShowingInspector ? null : (
+                                <TableCell
+                                  to={rowPath(ROOT_API_KEY_PARAM)}
+                                  isSelected={isRootSelected}
+                                >
+                                  <span className="font-mono">{previous.obfuscated}</span>
+                                </TableCell>
+                              )}
+                              <TableCell
+                                to={rowPath(ROOT_API_KEY_PARAM)}
+                                isSelected={isRootSelected}
+                              >
+                                <QuarantinedStatus until={previous.quarantineExpiresAt} />
+                              </TableCell>
+                              <TableCell
+                                to={rowPath(ROOT_API_KEY_PARAM)}
+                                isSelected={isRootSelected}
+                              >
+                                <ApiKeyAccessCell label="Trigger tasks" />
+                              </TableCell>
+                              {[0, 1, 2].map((cell) => (
+                                <TableCell
+                                  key={cell}
+                                  to={rowPath(ROOT_API_KEY_PARAM)}
+                                  isSelected={isRootSelected}
+                                >
+                                  –
+                                </TableCell>
+                              ))}
+                              <TableCell
+                                to={rowPath(ROOT_API_KEY_PARAM)}
+                                isSelected={isRootSelected}
+                              >
+                                {previous.lastUsedAt ? (
+                                  <DateTime date={previous.lastUsedAt} includeSeconds={false} />
+                                ) : (
+                                  "Not since replaced"
+                                )}
+                              </TableCell>
+                              <TableCell
+                                to={rowPath(ROOT_API_KEY_PARAM)}
+                                isSelected={isRootSelected}
+                              >
+                                <DateTime
+                                  date={previous.quarantineExpiresAt}
+                                  includeSeconds={false}
+                                />
+                              </TableCell>
+                              {showRevoked ? (
+                                <TableCell
+                                  to={rowPath(ROOT_API_KEY_PARAM)}
+                                  isSelected={isRootSelected}
+                                >
+                                  –
+                                </TableCell>
+                              ) : null}
+                              <TableCellMenu
+                                isSelected={isRootSelected}
+                                isSticky
+                                className="w-32"
+                                popoverContent={
+                                  <RevokePreviousRootApiKeyButton
+                                    id={previous.id}
+                                    obfuscated={previous.obfuscated}
+                                    canWrite={canWriteApiKeys}
+                                  />
+                                }
+                              />
+                            </TableRow>
+                          ))}
+
                           {apiKeys.map((apiKey) => {
                             const status = apiKeyStatus({
                               revokedAt: apiKey.revokedAt,
                               expiresAt: apiKey.expiresAt,
+                              quarantineExpiresAt: apiKey.quarantineExpiresAt,
                               now: loadedAt,
                             });
                             const isActive = status === "ACTIVE";
+                            const isQuarantined = status === "QUARANTINED";
                             const path = rowPath(apiKey.id);
                             const isSelected = apiKeyParam === apiKey.id;
 
                             return (
                               <TableRow
                                 key={apiKey.id}
-                                disabled={!isActive}
+                                disabled={!isActive && !isQuarantined}
                                 isSelected={isSelected}
                               >
                                 <TableCell to={path} isSelected={isSelected} isTabbableCell>
@@ -542,6 +677,8 @@ export default function Page() {
                                         </>
                                       }
                                     />
+                                  ) : isQuarantined && apiKey.quarantineExpiresAt ? (
+                                    <QuarantinedStatus until={apiKey.quarantineExpiresAt} />
                                   ) : (
                                     <ApiKeyStatusCombo status={status} className="text-xs" />
                                   )}
@@ -578,11 +715,18 @@ export default function Page() {
                                   />
                                 </TableCell>
                                 <TableCell to={path} isSelected={isSelected}>
-                                  {apiKey.expiresAt
-                                    ? (apiKeyExpiryEndDay(apiKey.expiresAt) ?? (
-                                        <DateTime date={apiKey.expiresAt} includeTime={false} />
-                                      ))
-                                    : "Never"}
+                                  {isQuarantined && apiKey.quarantineExpiresAt ? (
+                                    <DateTime
+                                      date={apiKey.quarantineExpiresAt}
+                                      includeSeconds={false}
+                                    />
+                                  ) : apiKey.expiresAt ? (
+                                    (apiKeyExpiryEndDay(apiKey.expiresAt) ?? (
+                                      <DateTime date={apiKey.expiresAt} includeTime={false} />
+                                    ))
+                                  ) : (
+                                    "Never"
+                                  )}
                                 </TableCell>
                                 {showRevoked ? (
                                   <TableCell to={path} isSelected={isSelected}>
@@ -637,8 +781,9 @@ export default function Page() {
                                           canWrite={canWriteApiKeys}
                                         />
                                       </>
-                                    ) : status === "EXPIRED" ? (
+                                    ) : status === "EXPIRED" || isQuarantined ? (
                                       // Expired keys can't be changed, but revoking takes them off the list.
+                                      // A quarantined key can't be changed either; revoking stops it now.
                                       <>
                                         <ViewApiKeyActivityMenuItem
                                           auditLog={auditLog}
@@ -971,5 +1116,19 @@ function RootApiKeyMigrationDialog({
         </div>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** Root keys don't record their use; only a quarantined previous root key does. */
+function NotTracked() {
+  return (
+    <div className="flex items-center gap-1 text-text-dimmed">
+      Not tracked
+      <InfoIconTooltip
+        disableHoverableContent
+        content="Root keys don't record when they're used. API keys do."
+        contentClassName="max-w-xs"
+      />
+    </div>
   );
 }

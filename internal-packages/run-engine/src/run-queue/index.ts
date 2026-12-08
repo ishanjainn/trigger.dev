@@ -30,6 +30,7 @@ import { promiseWithResolvers, tryCatch } from "@trigger.dev/core";
 import type { LogLevel } from "@trigger.dev/core/logger";
 import { Logger } from "@trigger.dev/core/logger";
 import { calculateNextRetryDelay, flattenAttributes } from "@trigger.dev/core/v3";
+import { WORKER_QUEUE_VERSION } from "@trigger.dev/core/v3/workers";
 import { type RetryOptions } from "@trigger.dev/core/v3/schemas";
 import { Decimal } from "@trigger.dev/database";
 import { CronSchema, Worker, type WorkerConcurrencyOptions } from "@trigger.dev/redis-worker";
@@ -51,6 +52,7 @@ import type {
 import { OutputPayload } from "./types.js";
 import { weightedWorkerQueueOrder } from "./weightedWorkerQueueOrder.js";
 import { WorkerQueueResolver } from "./workerQueueResolver.js";
+import { RunQueueScriptMetrics } from "./scriptMetrics.js";
 
 const SemanticAttributes = {
   QUEUE: "runqueue.queue",
@@ -90,6 +92,16 @@ const GATE_QUEUED_COUNTER_TTL_SECONDS = 86400;
 
 /** Concurrency sets the sweeper processes at once from one SCAN page (the old COUNT 10 page width). */
 export const SWEEPER_SET_CONCURRENCY = 10;
+// A stranded-run suspect not seen again within a day is dropped.
+const STRANDED_SUSPECT_RETENTION_MS = 24 * 60 * 60 * 1000;
+// The last sweep's stranded-run candidate count is forgotten after a day without sweeps.
+const STRANDED_SWEEP_CANDIDATES_TTL_SECONDS = 24 * 60 * 60;
+/**
+ * The stranded-run check scans the worker queue (LPOS), which blocks Redis for the length of the
+ * list. Past this length it skips the scan and reports "unknown", which is never requeued: a long
+ * backlog only delays reclaiming a stranded run until the list drains to this length.
+ */
+export const STRANDED_CHECK_MAX_WORKER_QUEUE_LENGTH = 10_000;
 
 // Used when the master-queue options are unset. Changing these changes every deployment that does not set them.
 export const MASTER_QUEUE_DEFAULTS = {
@@ -97,6 +109,69 @@ export const MASTER_QUEUE_DEFAULTS = {
   cooloffCountThreshold: 10,
   consumerDequeueCount: 10,
 } as const;
+
+export const MASTER_QUEUE_CONSUMERS_INTERVAL = {
+  /** Used when no interval is configured. */
+  defaultMs: 500,
+  /** Bounds for a runtime override, so a bad value can't stall or hammer the sweep. */
+  minOverrideMs: 500,
+  maxOverrideMs: 60_000,
+} as const;
+
+/** A runtime interval read: a number overrides the configured interval, undefined means no override. */
+export type MasterQueueConsumersIntervalRead = () => number | undefined;
+
+export type MasterQueueConsumersIntervalState = {
+  /** The interval the last good read produced. Updated by each good read. */
+  lastGoodMs?: number;
+  /** The configured interval: used as given when there is no override, and before any good read. */
+  fallbackMs?: number;
+  onError?: (error: unknown) => void;
+};
+
+function clampOverrideIntervalMs(intervalMs: number): number {
+  return Math.min(
+    MASTER_QUEUE_CONSUMERS_INTERVAL.maxOverrideMs,
+    Math.max(MASTER_QUEUE_CONSUMERS_INTERVAL.minOverrideMs, intervalMs)
+  );
+}
+
+/**
+ * The wait before the next master queue sweep. A static value is used as given. A function's number is
+ * an override, clamped to the override bounds; undefined means no override, so the configured fallback
+ * is used as given. A throw or a non-finite result keeps the last good interval, so a bad read can't
+ * speed sweeps up; before any good read it uses the fallback, else the default.
+ */
+export function resolveMasterQueueConsumersIntervalMs(
+  configured: number | MasterQueueConsumersIntervalRead | undefined,
+  state: MasterQueueConsumersIntervalState = {}
+): number {
+  if (typeof configured !== "function") {
+    return configured ?? MASTER_QUEUE_CONSUMERS_INTERVAL.defaultMs;
+  }
+
+  const configuredMs = state.fallbackMs ?? MASTER_QUEUE_CONSUMERS_INTERVAL.defaultMs;
+
+  let intervalMs: number | undefined;
+  try {
+    intervalMs = configured();
+  } catch (error) {
+    state.onError?.(error);
+    intervalMs = Number.NaN;
+  }
+
+  if (intervalMs === undefined) {
+    state.lastGoodMs = configuredMs;
+    return configuredMs;
+  }
+
+  if (!Number.isFinite(intervalMs)) {
+    return state.lastGoodMs ?? configuredMs;
+  }
+
+  state.lastGoodMs = clampOverrideIntervalMs(intervalMs);
+  return state.lastGoodMs;
+}
 
 /** Counters a dequeue script tallies for its reconcile work; positional on the reply's third slot. */
 type ReconcileCounters = {
@@ -121,6 +196,123 @@ type ReconcileCounters = {
 function boundedInt(value: number | undefined, fallback: number, min: number, max: number): number {
   if (value === undefined || !Number.isFinite(value)) return fallback;
   return Math.min(max, Math.max(min, Math.floor(value)));
+}
+
+/** How long a run whose worker queue push was refused waits before the next attempt. */
+const WORKER_QUEUE_PUSH_RETRY_DELAY_MS = 1000;
+/** Key (+ CK variant name) holding a variant's retry deadline after a refused push. */
+const CK_PUSH_RETRY_KEY_PREFIX = "workerQueuePushRetryAt:";
+
+/**
+ * Pushes a run onto its worker queue from inside a dequeue script, so taking the concurrency
+ * slot and the push commit together. A push made afterwards in a separate call can fail (OOM, a
+ * dropped connection, a crash) and leave the run holding a slot on no queue.
+ *
+ * Call __pushToWorkerQueue before taking the slot and take it only if that returns true. Redis
+ * does not undo a script's earlier writes when a later command fails, so a failed push must leave
+ * the run untouched in its queue for the next dequeue.
+ *
+ * The writes after a successful push must not raise: Redis would keep the push and abort the
+ * admission, leaving the run both queued and pushed.
+ *
+ * Under OOM, Redis refuses writes only until the script's first write succeeds. In a clean script
+ * the push is that first write, so it is refused, nothing is taken and the run is not re-scored;
+ * the script then errors at its closing master queue update, so the caller sees a failed dequeue,
+ * not a push failure in the reply. Push failures in the reply cover refusals that do not abort the script, such as a worker
+ * queue key of the wrong type.
+ *
+ * Mirrors WorkerQueueResolver.getWorkerQueueFromMessage. The script must define `keyPrefix` and
+ * `messageKeyPrefix`, pass the overrides JSON ('' for none) and the unprefixed worker queue key
+ * prefix as the given ARGV slots, and return __wqPushFailuresReply() in its reply.
+ */
+
+function workerQueuePushLua(overridesArg: number, workerQueueKeyPrefixArg: number) {
+  return `
+local __wqKeyPrefix = keyPrefix .. (ARGV[${workerQueueKeyPrefixArg}] or '')
+-- Refused pushes, returned to the caller by __wqPushFailuresReply: a refused push leaves the run
+-- in its queue, so without this a stuck queue would look like one with no capacity.
+local __wqPushFailures = 0
+local __wqPushError = false
+-- Worker queues that refused a push in this call. Later runs for them are deferred without a
+-- push, so a run cannot be pushed ahead of an earlier one that was refused.
+local __wqRefused = {}
+-- Spaces deferred runs 1ms apart, so they keep their order instead of tying on one score.
+local __wqDeferSeq = 0
+-- Decoded on first use, so a call that admits no v2 run does not pay for it.
+local __wqOverridesDecoded = false
+local __wqOverridesTable = nil
+local function __wqOverrides()
+  if not __wqOverridesDecoded then
+    __wqOverridesDecoded = true
+    local raw = ARGV[${overridesArg}]
+    if raw and raw ~= '' then
+      local ok, decoded = pcall(cjson.decode, raw)
+      if ok and type(decoded) == 'table' then __wqOverridesTable = decoded end
+    end
+  end
+  return __wqOverridesTable
+end
+
+local function __wqPick(map, key)
+  if type(map) ~= 'table' or type(key) ~= 'string' then return nil end
+  local value = map[key]
+  if type(value) == 'string' and value ~= '' then return value end
+  return nil
+end
+
+local function __wqIsVersioned(name)
+  return type(name) == 'string' and string.match(name, '^[^:]*:([^:]*)') == '${WORKER_QUEUE_VERSION}'
+end
+
+local function __wqResolve(m)
+  if m.version == '2' then
+    local overrides = __wqOverrides()
+    if overrides and not __wqIsVersioned(m.workerQueue) then
+      local override = __wqPick(overrides.environmentId, m.environmentId)
+        or __wqPick(overrides.projectId, m.projectId)
+        or __wqPick(overrides.orgId, m.orgId)
+        or __wqPick(overrides.workerQueue, m.workerQueue)
+      if override then return override end
+    end
+    return m.workerQueue
+  end
+  if m.environmentType == 'DEVELOPMENT' then return m.environmentId end
+  if type(m.masterQueues) == 'table' then return m.masterQueues[1] end
+  return nil
+end
+
+local function __pushToWorkerQueue(messageData, messageId)
+  local workerQueue = type(messageData) == 'table' and __wqResolve(messageData) or nil
+  -- Same key the Node side produces for a missing value: workerQueueKey('').
+  if type(workerQueue) ~= 'string' then workerQueue = '' end
+  if __wqRefused[workerQueue] then return false end
+  local pushed = redis.pcall('RPUSH', __wqKeyPrefix .. workerQueue, string.sub(messageKeyPrefix, #keyPrefix + 1) .. messageId)
+  if type(pushed) == 'number' then return true end
+  __wqRefused[workerQueue] = true
+  __wqPushFailures = __wqPushFailures + 1
+  if not __wqPushError then
+    __wqPushError = type(pushed) == 'table' and tostring(pushed.err) or tostring(pushed)
+  end
+  return false
+end
+
+-- A refused run goes behind the runs due now, the way a nack re-scores a run, so a destination
+-- that keeps refusing cannot pin the read window and starve runs for healthy destinations.
+-- The run loses its original score (FIFO position and priority offset) in exchange. Runs
+-- deferred in the same call keep their order relative to each other.
+local function __deferRefusedRun(queueKey, envQueueKey, messageId, currentTime)
+  __wqDeferSeq = __wqDeferSeq + 1
+  local retryAt = currentTime + ${WORKER_QUEUE_PUSH_RETRY_DELAY_MS} + __wqDeferSeq
+  redis.pcall('ZADD', queueKey, 'XX', retryAt, messageId)
+  redis.pcall('ZADD', envQueueKey, 'XX', retryAt, messageId)
+  return retryAt
+end
+
+local function __wqPushFailuresReply()
+  if __wqPushFailures == 0 then return false end
+  return { __wqPushFailures, __wqPushError }
+end
+`;
 }
 
 /**
@@ -153,12 +345,41 @@ local function __waitersKey(setKey)
   if p then return string.sub(variant, 1, p - 1) .. ':ckWaiters:' .. string.sub(variant, p + 4) end
   return variant .. ':waiters'
 end
+-- A pool's busy marker, named the same way: <base>:ckParkBusy:<key>, <base>:parkBusy or
+-- <base>:groupParkBusy. Set by parks at or above the park rate; wakes never remove it.
+local function __parkBusyKey(setKey)
+  local group = ':groupConcurrency'
+  if string.sub(setKey, -#group) == group then
+    return string.sub(setKey, 1, -#group - 1) .. ':groupParkBusy'
+  end
+  local variant = string.sub(setKey, 1, -#':currentConcurrency' - 1)
+  local p = string.find(variant, ':ck:', 1, true)
+  if p then return string.sub(variant, 1, p - 1) .. ':ckParkBusy:' .. string.sub(variant, p + 4) end
+  return variant .. ':parkBusy'
+end
+-- An environment's parked marker: <env>:gateParked, set by every park for twice the longest park
+-- (never shortened), so it outlives every waiters zset in the environment. A wake in an
+-- environment without it has no waiter to pop and returns at once. Read once per pool's
+-- environment a call; a park in the same call marks it set.
+local __envParked = {}
+local function __envParkedKey(setKey)
+  local q = string.find(setKey, ':queue:', 1, true)
+  if not q then return nil end
+  return string.sub(setKey, 1, q - 1) .. ':gateParked'
+end
 -- Pops until count waiters are woken, dropping dead entries (a sub-queue gone or already due)
 -- on the way. It pops no more once 20 have been dropped; a pop takes up to count entries, so a
 -- reconcile wake for many pruned slots can drop more than 20 in its one pop.
 local function __poolWake(setKey, keyPrefix, count)
   local q = string.find(setKey, ':queue:', #keyPrefix + 1, true)
   if not q then return end
+  local parkedKey = __envParkedKey(setKey)
+  local parked = __envParked[parkedKey]
+  if parked == nil then
+    parked = redis.call('EXISTS', parkedKey) == 1
+    __envParked[parkedKey] = parked
+  end
+  if not parked then return end
   local envPart = string.sub(setKey, #keyPrefix + 1, q + 6)
   local waitersKey = __waitersKey(setKey)
   local woken, dropped = 0, 0
@@ -688,7 +909,11 @@ local earliest = redis.call('ZRANGE', messageQueue, 0, 0, 'WITHSCORES')
 if #earliest == 0 then
   redis.call('ZREM', ckIndexKey, messageQueueName)
 else
-  redis.call('ZADD', ckIndexKey, earliest[2], messageQueueName)
+  -- Keep a refused worker queue push's retry deadline, or this cancels its backoff.
+  local indexScore = tonumber(earliest[2])
+  local retryAt = tonumber(redis.call('GET', keyPrefix .. '${CK_PUSH_RETRY_KEY_PREFIX}' .. messageQueueName))
+  if retryAt and retryAt > indexScore then indexScore = retryAt end
+  redis.call('ZADD', ckIndexKey, indexScore, messageQueueName)
 end
 
 -- Rebalance master queue with ck:* member
@@ -777,7 +1002,11 @@ local earliestInCkQueue = redis.call('ZRANGE', messageQueueKey, 0, 0, 'WITHSCORE
 if #earliestInCkQueue == 0 then
   redis.call('ZREM', ckIndexKey, messageQueueName)
 else
-  redis.call('ZADD', ckIndexKey, earliestInCkQueue[2], messageQueueName)
+  -- Keep a refused worker queue push's retry deadline, or this cancels its backoff.
+  local indexScore = tonumber(earliestInCkQueue[2])
+  local retryAt = tonumber(redis.call('GET', keyPrefix .. '${CK_PUSH_RETRY_KEY_PREFIX}' .. messageQueueName))
+  if retryAt and retryAt > indexScore then indexScore = retryAt end
+  redis.call('ZADD', ckIndexKey, indexScore, messageQueueName)
 end
 
 -- Rebalance master queue with ck:* member
@@ -898,7 +1127,11 @@ end
 -- Rebalance CK index
 local earliest = redis.call('ZRANGE', messageQueueKey, 0, 0, 'WITHSCORES')
 if #earliest > 0 then
-  redis.call('ZADD', ckIndexKey, earliest[2], messageQueueName)
+  -- Keep a refused worker queue push's retry deadline, or this cancels its backoff.
+  local indexScore = tonumber(earliest[2])
+  local retryAt = tonumber(redis.call('GET', keyPrefix .. '${CK_PUSH_RETRY_KEY_PREFIX}' .. messageQueueName))
+  if retryAt and retryAt > indexScore then indexScore = retryAt end
+  redis.call('ZADD', ckIndexKey, indexScore, messageQueueName)
 end
 
 -- Rebalance master queue with ck:* member
@@ -1010,7 +1243,10 @@ if enableFastPath == '1' then
           end
         end
 
-        if totalAllowsFastPath and gatesAllowFastPath then
+        -- Push first, and take the slot only if the push succeeded: Redis keeps a script's
+        -- earlier writes when a later command fails, so a refused push after the SADDs would
+        -- leave the run holding a slot on no queue. A refused push falls through to the slow path.
+        if totalAllowsFastPath and gatesAllowFastPath and type(redis.pcall('RPUSH', workerQueueKey, messageKeyValue)) == 'number' then
           redis.call('SET', messageKey, messageData)
           redis.call('SADD', queueCurrentConcurrencyKey, messageId)
           redis.call('SADD', envCurrentConcurrencyKey, messageId)
@@ -1020,7 +1256,6 @@ if enableFastPath == '1' then
           if gateMsg then
             __gatesAcquire(keyPrefix, gateMsg, messageId)
           end
-          redis.call('RPUSH', workerQueueKey, messageKeyValue)
 ${QUEUE_METRICS_CK_ENQUEUE_FASTPATH_GAUGE_LUA}
           -- Fast-path skips the CK variant zset entirely; lengthCounter is unchanged.
           -- runningCounter is bumped later by dequeueMessageFromKeyTracked when the
@@ -1059,7 +1294,8 @@ if added == 1 then
   __gateQueuedDeltaRaw(keyPrefix, messageData, 1)
 end
 
--- Rebalance CK index
+-- Rebalance CK index. A variant whose worker queue push was just refused keeps its retry
+-- deadline: its next run is usually due, and putting that score back would cancel the backoff.
 local earliest = redis.call('ZRANGE', queueKey, 0, 0, 'WITHSCORES')
 if #earliest > 0${
   park
@@ -1069,7 +1305,10 @@ if #earliest > 0${
   and (earliest[1] == messageId or not redis.call('ZSCORE', ckIndexKey, queueName))`
     : ""
 } then
-  redis.call('ZADD', ckIndexKey, earliest[2], queueName)
+  local indexScore = tonumber(earliest[2])
+  local retryAt = tonumber(redis.call('GET', keyPrefix .. '${CK_PUSH_RETRY_KEY_PREFIX}' .. queueName))
+  if retryAt and retryAt > indexScore then indexScore = retryAt end
+  redis.call('ZADD', ckIndexKey, indexScore, queueName)
 end
 
 -- Rebalance master queue with ck:* member
@@ -1194,7 +1433,10 @@ if enableFastPath == '1' then
           end
         end
 
-        if totalAllowsFastPath and gatesAllowFastPath then
+        -- Push first, and take the slot only if the push succeeded: Redis keeps a script's
+        -- earlier writes when a later command fails, so a refused push after the SADDs would
+        -- leave the run holding a slot on no queue. A refused push falls through to the slow path.
+        if totalAllowsFastPath and gatesAllowFastPath and type(redis.pcall('RPUSH', workerQueueKey, messageKeyValue)) == 'number' then
           redis.call('SET', messageKey, messageData)
           redis.call('SADD', queueCurrentConcurrencyKey, messageId)
           redis.call('SADD', envCurrentConcurrencyKey, messageId)
@@ -1204,7 +1446,6 @@ if enableFastPath == '1' then
           if gateMsg then
             __gatesAcquire(keyPrefix, gateMsg, messageId)
           end
-          redis.call('RPUSH', workerQueueKey, messageKeyValue)
 ${QUEUE_METRICS_CK_ENQUEUE_FASTPATH_GAUGE_LUA}
           return __qmret(1)
         end
@@ -1236,7 +1477,8 @@ if added == 1 then
   __gateQueuedDeltaRaw(keyPrefix, messageData, 1)
 end
 
--- Rebalance CK index
+-- Rebalance CK index. A variant whose worker queue push was just refused keeps its retry
+-- deadline: its next run is usually due, and putting that score back would cancel the backoff.
 local earliest = redis.call('ZRANGE', queueKey, 0, 0, 'WITHSCORES')
 if #earliest > 0${
   park
@@ -1246,7 +1488,10 @@ if #earliest > 0${
   and (earliest[1] == messageId or not redis.call('ZSCORE', ckIndexKey, queueName))`
     : ""
 } then
-  redis.call('ZADD', ckIndexKey, earliest[2], queueName)
+  local indexScore = tonumber(earliest[2])
+  local retryAt = tonumber(redis.call('GET', keyPrefix .. '${CK_PUSH_RETRY_KEY_PREFIX}' .. queueName))
+  if retryAt and retryAt > indexScore then indexScore = retryAt end
+  redis.call('ZADD', ckIndexKey, indexScore, queueName)
 end
 
 -- Rebalance master queue with ck:* member
@@ -1293,6 +1538,8 @@ export type RunQueueOptions = {
   name: string;
   tracer: Tracer;
   redis: RedisOptions;
+  /** Worker queue overrides JSON. Defaults to RUN_ENGINE_WORKER_QUEUE_OVERRIDES. */
+  workerQueueOverrides?: string;
   defaultEnvConcurrency: number;
   defaultEnvConcurrencyBurstFactor?: number;
   windowSize?: number;
@@ -1304,11 +1551,27 @@ export type RunQueueOptions = {
   retryOptions?: RetryOptions;
   shardCount?: number;
   masterQueueConsumersDisabled?: boolean;
-  masterQueueConsumersIntervalMs?: number;
+  /**
+   * Wait between master queue sweeps. A function is read before every wait, so the interval can
+   * change without a restart: a number overrides it, clamped to 500ms-60s; undefined uses
+   * masterQueueConsumersIntervalFallbackMs as given. A throw or non-finite result keeps the last good
+   * interval, or uses the fallback before any good read.
+   */
+  masterQueueConsumersIntervalMs?: number | MasterQueueConsumersIntervalRead;
+  /**
+   * The configured interval for a function: used as given when it returns undefined (no override)
+   * and when a read fails before any read has succeeded. Defaults to 500ms.
+   */
+  masterQueueConsumersIntervalFallbackMs?: number;
   masterQueueCooloffPeriodMs?: number;
   masterQueueCooloffCountThreshold?: number;
   masterQueueConsumerDequeueCount?: number;
   processWorkerQueueDebounceMs?: number;
+  /**
+   * Per-script call counts and latency (`runqueue.script.*`) and `runqueue.dequeue.wait`, tagged
+   * by caller path. Off by default: it wraps every script call.
+   */
+  scriptMetricsEnabled?: boolean;
   /**
    * TTL (seconds) applied to the per-base-queue lengthCounter/runningCounter on
    * lazy-init. Bounds the maximum window for any drift accumulated during a
@@ -1399,9 +1662,14 @@ export type RunQueueOptions = {
      * head run's TTL. It also waits on its pool, and a slot freed there by a gate release or a
      * reconcile prune makes the oldest few waiters due at once. So a queue re-reads about
      * `rechecksPerSecond` blocked sub-queues a second, however many there are, up to
-     * `rechecksPerSecond * maxMs / 1000` of them. Capacity freed any other way (a limit raised,
-     * gates switched off, a run of the gate's own queue finishing, a waiter past a pool's oldest
-     * 1000) is found when the park ends.
+     * `rechecksPerSecond * maxMs / 1000` of them. A queue with fewer than `rechecksPerSecond`
+     * sub-queues waiting or being read keeps the 1s retry and records no waiter, since its park would be the
+     * 1s floor, unless its pool parked a key at or above that rate in the last `maxMs` (up to
+     * `2 * maxMs`):
+     * then its keys keep being parked and woken, so the end of a draining backlog is not left
+     * to the retry. Capacity freed any other way (a limit raised, gates switched off, a run of
+     * the gate's own queue finishing, a waiter past a pool's oldest 1000) is found when the park
+     * ends.
      */
     park?: {
       /**
@@ -1436,6 +1704,8 @@ export type RunQueueOptions = {
     /** SCAN COUNT hint per call while looking for currentConcurrency sets */
     scanCount?: number;
     callback: ConcurrencySweeperCallback;
+    /** Called once a sweep has passed every page to `callback`. Errors are logged, not thrown. */
+    onSweepComplete?: (sweep: ConcurrencySweep) => Promise<void>;
   };
   /** TTL system for automatic run expiration */
   ttlSystem?: {
@@ -1456,8 +1726,15 @@ export type RunQueueOptions = {
   };
 };
 
+/**
+ * Identifies one concurrency sweep. Sequence numbers increase per RunQueue instance. `incomplete` is
+ * set when part of the sweep failed or was skipped, so some runs holding a slot were never seen.
+ */
+export type ConcurrencySweep = { sequence: number; incomplete?: boolean };
+
 type ConcurrencySweeperCallback = (
-  runIds: string[]
+  runIds: string[],
+  sweep?: ConcurrencySweep
 ) => Promise<Array<{ id: string; orgId: string }>>;
 
 type DequeuedMessage = {
@@ -1555,11 +1832,14 @@ export class RunQueue {
   #baseScripts = new Map<string, string>();
   private _gateSkipAheadExhausted: Counter;
   private _dequeueScriptDuration: Histogram;
+  private _scriptMetrics: RunQueueScriptMetrics;
   private _reconcilePasses: Counter;
   private _reconcileSkipped: Counter;
   private _reconcileScanned: Counter;
   private _reconcilePruned: Counter;
   private _reconcileUnblocked: Counter;
+  private _strandedCheckUnknown: Histogram;
+  private _concurrencySweepSequence = 0;
 
   constructor(public readonly options: RunQueueOptions) {
     this.shardCount = options.shardCount ?? 2;
@@ -1593,8 +1873,15 @@ export class RunQueue {
     });
     this.logger = options.logger ?? new Logger("RunQueue", options.logLevel ?? "info");
 
-    this.workerQueueResolver = new WorkerQueueResolver({ logger: this.logger });
+    this.workerQueueResolver = new WorkerQueueResolver({
+      logger: this.logger,
+      overrideConfig: options.workerQueueOverrides,
+    });
     this._meter = options.meter ?? getMeter("run-queue");
+    this._scriptMetrics = new RunQueueScriptMetrics(
+      this._meter,
+      options.scriptMetricsEnabled ?? false
+    );
 
     const workerQueueObservableGauge = this._meter.createObservableGauge(
       "runqueue.workerQueue.length",
@@ -1619,7 +1906,7 @@ export class RunQueue {
 
     this._dequeueScriptDuration = this._meter.createHistogram("runqueue.dequeue.script.duration", {
       description:
-        "Wall-clock latency of one dequeue Lua script execution, split by whether a reconcile pass ran",
+        "Wall-clock latency of one dequeue Lua script execution, split by whether a reconcile pass ran and by caller path",
       unit: "ms",
       valueType: ValueType.DOUBLE,
     });
@@ -1649,6 +1936,12 @@ export class RunQueue {
       description:
         "Leaked members removed by reconcile, by rule (message key gone vs absent from home set)",
       unit: "members",
+      valueType: ValueType.INT,
+    });
+    this._strandedCheckUnknown = this._meter.createHistogram("runqueue.stranded_check.unknown", {
+      description:
+        "Stranded-run checks that skipped the worker-queue scan because the list was longer than the bound, by list length",
+      unit: "entries",
       valueType: ValueType.INT,
     });
     this._reconcileUnblocked = this._meter.createCounter("runqueue.reconcile.unblocked", {
@@ -1697,13 +1990,17 @@ export class RunQueue {
       logger: new Logger("RunQueueWorker", options.logLevel ?? "info"),
       jobs: {
         processQueueForWorkerQueue: async (job) => {
-          await this.#processQueueForWorkerQueue(job.payload.queueKey, job.payload.environmentId);
+          await this._scriptMetrics.withPath("job", () =>
+            this.#processQueueForWorkerQueue(job.payload.queueKey, job.payload.environmentId)
+          );
         },
         scanConcurrencySets: async (job) => {
-          await this.scanConcurrencySets();
+          await this._scriptMetrics.withPath("concurrency_sweeper", () =>
+            this.scanConcurrencySets()
+          );
         },
         processMarkedRuns: async (job) => {
-          await this.processMarkedRuns();
+          await this._scriptMetrics.withPath("concurrency_sweeper", () => this.processMarkedRuns());
         },
       },
     });
@@ -1718,6 +2015,7 @@ export class RunQueue {
     this.#startTtlConsumers();
     this.#registerCommands(false);
     if (this.gatePark) this.#registerCommands(true);
+    this._scriptMetrics.instrument(this.redis);
   }
 
   get name() {
@@ -2401,6 +2699,20 @@ export class RunQueue {
     return this.redis.exists(this.keys.messageKey(orgId, messageId));
   }
 
+  /** Whether a nack of this message would use up its dequeue attempts and dead-letter it. */
+  public isLastDequeueAttempt(message: OutputPayload): boolean {
+    const maxAttempts = this.retryOptions.maxAttempts ?? defaultRetrySettings.maxAttempts;
+    return message.attempt + 1 >= maxAttempts;
+  }
+
+  /**
+   * Counts a run failed for using up its dequeue attempts as dead-lettered in the queue metrics,
+   * for a caller that fails the run without moving it to the dead letter queue.
+   */
+  public recordDequeueAttemptsExhausted(message: OutputPayload): void {
+    this.#emitQueueMetric(message.queue, { op: "dlq", q: message.queue });
+  }
+
   public async readMessage(orgId: string, messageId: string) {
     return this.readMessageFromKey(this.keys.messageKey(orgId, messageId));
   }
@@ -2528,6 +2840,11 @@ export class RunQueue {
 
         span.setAttribute("fastPath", fastPathTaken);
 
+        if (fastPathTaken && this._scriptMetrics.enabled) {
+          // The enqueue script pushed the run straight to its worker queue.
+          this._scriptMetrics.recordDequeueWait([{ message: messagePayload }]);
+        }
+
         this.#emitQueueMetric(queueKey, { op: "enqueue", q: queueKey });
 
         if (!fastPathTaken && !skipDequeueProcessing) {
@@ -2580,12 +2897,16 @@ export class RunQueue {
     return this.#trace(
       "dequeueMessageFromWorkerQueue",
       async (span) => {
-        const dequeuedMessage = await this.#callDequeueMessageFromWorkerQueues({
-          workerQueues,
-          blockingPop: options?.blockingPop ?? true,
-          blockingPopTimeoutSeconds:
-            options?.blockingPopTimeoutSeconds ?? this.options.dequeueBlockingTimeoutSeconds ?? 10,
-        });
+        const dequeuedMessage = await this._scriptMetrics.withPath("worker_pop", () =>
+          this.#callDequeueMessageFromWorkerQueues({
+            workerQueues,
+            blockingPop: options?.blockingPop ?? true,
+            blockingPopTimeoutSeconds:
+              options?.blockingPopTimeoutSeconds ??
+              this.options.dequeueBlockingTimeoutSeconds ??
+              10,
+          })
+        );
 
         if (!dequeuedMessage) {
           return;
@@ -2755,8 +3076,9 @@ export class RunQueue {
         if (resetAttemptCount) {
           message.attempt = 0;
         } else if (incrementAttemptCount) {
+          const lastAttempt = this.isLastDequeueAttempt(message);
           message.attempt = message.attempt + 1;
-          if (message.attempt >= maxAttempts) {
+          if (lastAttempt) {
             await this.#callMoveToDeadLetterQueue({ message });
             this.#emitQueueMetric(message.queue, { op: "dlq", q: message.queue });
             return false;
@@ -3119,6 +3441,25 @@ export class RunQueue {
     this.logger.debug(`Started ${this.shardCount} master queue consumers`);
   }
 
+  // Shared by every shard's consumer, so one good read covers them all.
+  #masterQueueConsumersIntervalState?: MasterQueueConsumersIntervalState;
+
+  #masterQueueConsumersIntervalMs(): number {
+    this.#masterQueueConsumersIntervalState ??= {
+      fallbackMs: this.options.masterQueueConsumersIntervalFallbackMs,
+      onError: (error) =>
+        this.logger.error("Failed to read the master queue consumers interval", {
+          error,
+          service: this.name,
+        }),
+    };
+
+    return resolveMasterQueueConsumersIntervalMs(
+      this.options.masterQueueConsumersIntervalMs,
+      this.#masterQueueConsumersIntervalState
+    );
+  }
+
   async #startMasterQueueConsumer(shard: number) {
     let lastProcessedAt = Date.now();
     let processedCount = 0;
@@ -3126,9 +3467,13 @@ export class RunQueue {
     const consumerId = nanoid();
 
     try {
-      for await (const _ of setInterval(this.options.masterQueueConsumersIntervalMs ?? 500, null, {
-        signal: this.abortController.signal,
-      })) {
+      // Wait after each sweep rather than on a fixed setInterval: the setInterval iterator queues
+      // ticks missed during a slow sweep and replays them back to back.
+      while (true) {
+        await setTimeout(this.#masterQueueConsumersIntervalMs(), null, {
+          signal: this.abortController.signal,
+        });
+
         this.logger.verbose(`Processing master queue shard ${shard}`, {
           processedCount,
           lastProcessedAt,
@@ -3140,14 +3485,16 @@ export class RunQueue {
         const now = performance.now();
 
         const [error, results] = await tryCatch(
-          this.#processMasterQueueShard(
-            shard,
-            consumerId,
-            // A count below 1 would dequeue nothing and strand runs only the sweep can move.
-            Math.max(
-              1,
-              this.options.masterQueueConsumerDequeueCount ??
-                MASTER_QUEUE_DEFAULTS.consumerDequeueCount
+          this._scriptMetrics.withPath("sweep", () =>
+            this.#processMasterQueueShard(
+              shard,
+              consumerId,
+              // A count below 1 would dequeue nothing and strand runs only the sweep can move.
+              Math.max(
+                1,
+                this.options.masterQueueConsumerDequeueCount ??
+                  MASTER_QUEUE_DEFAULTS.consumerDequeueCount
+              )
             )
           )
         );
@@ -3232,7 +3579,9 @@ export class RunQueue {
       })) {
         const now = Date.now();
 
-        const [error, expiredRuns] = await tryCatch(this.#expireTtlRuns(shard, now, batchSize));
+        const [error, expiredRuns] = await tryCatch(
+          this._scriptMetrics.withPath("ttl", () => this.#expireTtlRuns(shard, now, batchSize))
+        );
 
         if (error) {
           this.logger.error(`Failed to expire TTL runs for shard ${shard}`, {
@@ -3409,10 +3758,12 @@ export class RunQueue {
   async processMasterQueueForEnvironment(environmentId: string, maxCount: number = 10) {
     const shard = this.keys.masterQueueShardForEnvironment(environmentId, this.shardCount);
 
-    return this.#processMasterQueueShard(shard, environmentId, maxCount);
+    return this._scriptMetrics.withPath("sweep", () =>
+      this.#processMasterQueueShard(shard, environmentId, maxCount)
+    );
   }
 
-  // Test-only: directly dequeue from a queue (CK or non-CK) without enqueuing to worker queue
+  // Test-only: directly dequeue from a queue (CK or non-CK). The scripts push onto the worker queue.
   async testDequeueFromMasterQueue(
     shard: number,
     environmentId: string,
@@ -3474,7 +3825,7 @@ export class RunQueue {
           attemptedEnvs++;
 
           for (const queue of env.queues) {
-            const cooloffState = this._queueCooloffStates.get(queue) ?? {
+            let cooloffState: QueueCooloffState = this._queueCooloffStates.get(queue) ?? {
               _tag: "normal",
               consecutiveFailures: 0,
             };
@@ -3485,6 +3836,8 @@ export class RunQueue {
                 continue;
               } else {
                 this._queueCooloffStates.delete(queue);
+                // Start counting again, so an empty result now counts toward the next cooloff.
+                cooloffState = { _tag: "normal", consecutiveFailures: 0 };
               }
             }
 
@@ -3531,19 +3884,22 @@ export class RunQueue {
                     MASTER_QUEUE_DEFAULTS.cooloffCountThreshold
                 ); // Don't let the cooloff count be less than 1
 
+                // Count this empty result first, so a threshold of N parks after N empty results.
+                const consecutiveFailures = cooloffState.consecutiveFailures + 1;
+
                 this.logger.debug("Evaluating cooloff state", {
                   queue,
                   cooloffState,
                   cooloffCountThreshold,
-                  consecutiveFailures: cooloffState.consecutiveFailures,
+                  consecutiveFailures,
                 });
 
-                if (cooloffState.consecutiveFailures >= cooloffCountThreshold) {
+                if (consecutiveFailures >= cooloffCountThreshold) {
                   this.logger.debug("Setting cooloff state", {
                     queue,
                     cooloffState,
                     cooloffCountThreshold,
-                    consecutiveFailures: cooloffState.consecutiveFailures,
+                    consecutiveFailures,
                     cooloffExpiresAt: new Date(
                       Date.now() +
                         (this.options.masterQueueCooloffPeriodMs ??
@@ -3561,7 +3917,7 @@ export class RunQueue {
                 } else {
                   this._queueCooloffStates.set(queue, {
                     _tag: "normal",
-                    consecutiveFailures: cooloffState.consecutiveFailures + 1,
+                    consecutiveFailures,
                   });
                 }
               }
@@ -3571,7 +3927,7 @@ export class RunQueue {
 
             messagesDequeued += messages.length;
 
-            await this.#enqueueMessagesToWorkerQueues(messages);
+            this.#logWorkerQueuePushes(messages);
           }
         }
 
@@ -3615,45 +3971,50 @@ export class RunQueue {
       return;
     }
 
-    await this.#enqueueMessagesToWorkerQueues(messages);
+    this.#logWorkerQueuePushes(messages);
 
     if (messages.length === 10) {
       await this.#processQueueForWorkerQueue(queueKey, environmentId);
     }
   }
 
-  async #enqueueMessagesToWorkerQueues(messages: DequeuedMessage[]) {
-    await this.#trace("enqueueMessagesToWorkerQueues", async (span) => {
-      span.setAttribute("message_count", messages.length);
-
-      const pipeline = this.redis.pipeline();
-
-      const operations = [];
-
-      for (const message of messages) {
-        const workerQueueKey = this.keys.workerQueueKey(
-          this.#getWorkerQueueFromMessage(message.message)
-        );
-
-        const messageKeyValue = this.keys.messageKey(message.message.orgId, message.messageId);
-
-        operations.push({
-          workerQueueKey: workerQueueKey,
-          messageId: message.messageId,
-        });
-
-        pipeline.rpush(workerQueueKey, messageKeyValue);
-      }
-
-      span.setAttribute("operations_count", operations.length);
-
-      this.logger.info("enqueueMessagesToWorkerQueues", {
-        service: this.name,
-        operations,
-      });
-
-      await pipeline.exec();
+  /** The dequeue scripts push each admitted run onto its worker queue; this only logs where. */
+  #logWorkerQueuePushes(messages: DequeuedMessage[]) {
+    // The dequeue scripts return only runs they pushed, so each one reached a worker queue.
+    if (this._scriptMetrics.enabled) this._scriptMetrics.recordDequeueWait(messages);
+    this.logger.info("enqueueMessagesToWorkerQueues", {
+      service: this.name,
+      operations: messages.map((message) => ({
+        workerQueueKey: this.keys.workerQueueKey(this.#getWorkerQueueFromMessage(message.message)),
+        messageId: message.messageId,
+      })),
     });
+  }
+
+  /**
+   * A refused push leaves its run in its queue and returns nothing, which otherwise looks the
+   * same as a queue with no capacity. The count is of refusals: runs deferred without a push
+   * because their worker queue already refused in the same call are not counted.
+   */
+  #recordWorkerQueuePushFailures(
+    span: Span,
+    queue: string,
+    failures: [number, string] | false | null | undefined
+  ) {
+    if (!failures) return;
+    const [count, error] = failures;
+    span.setAttribute("worker_queue_push_failures", count);
+    this.logger.error("Dequeue script could not push runs to their worker queue", {
+      service: this.name,
+      queue,
+      count,
+      error,
+    });
+  }
+
+  /** ARGV for workerQueuePushLua: the overrides JSON and the unprefixed worker queue key prefix. */
+  #workerQueuePushArgs(): [string, string] {
+    return [this.workerQueueResolver.overridesJson(), this.keys.workerQueueKey("")];
   }
 
   /**
@@ -3728,10 +4089,12 @@ export class RunQueue {
   ): void {
     const reconcile = this.#parseReconcileReply(reconcileReply);
     const passes = reconcile ? reconcile.passesGroup + reconcile.passesGate : 0;
+    const path = this._scriptMetrics.currentPath;
 
     this._dequeueScriptDuration.record(performance.now() - startedAt, {
       script,
       reconciled: passes > 0,
+      ...(path ? { path } : {}),
     });
 
     if (!reconcile) return;
@@ -4141,6 +4504,7 @@ export class RunQueue {
         this.options.totalConcurrencyEnabled ? "1" : "0",
         this.options.concurrencyKeyLimitsEnabled ? "1" : "0",
         ...this.reconcileArgs,
+        ...this.#workerQueuePushArgs(),
         metricsGaugeArg
       );
 
@@ -4150,6 +4514,7 @@ export class RunQueue {
        * script and any reconcile work, and keep element 0 as the array.
        */
       this.#recordDequeueScript(span, "queue", messageQueue, scriptStartedAt, reply?.[2]);
+      this.#recordWorkerQueuePushFailures(span, messageQueue, reply?.[3]);
       const gauge = reply?.[1] ?? null;
       if (gauge) this.#emitGauge(messageQueue, gauge);
       const result = reply?.[0] ?? null;
@@ -4296,11 +4661,13 @@ export class RunQueue {
         this.options.concurrencyKeyLimitsEnabled ? "1" : "0",
         ...this.reconcileArgs,
         this.gateSkipAheadArg,
+        ...this.#workerQueuePushArgs(),
         ...argsTail
       );
 
       /** Reply is [flatMessages|null, gauge|null, reconcile|null, skipAheadExhausted?]; the CK aggregate gauge rides here. */
       this.#recordDequeueScript(span, "ck", ckWildcardQueue, scriptStartedAt, reply?.[2]);
+      this.#recordWorkerQueuePushFailures(span, ckWildcardQueue, reply?.[4]);
       if (Number(reply?.[3]) === 1) {
         span.setAttribute("gate_skip_ahead_exhausted", true);
         this._gateSkipAheadExhausted.add(1);
@@ -4821,6 +5188,8 @@ export class RunQueue {
 
     this.logger.debug("Scanning concurrency sets for completed runs");
 
+    const sweep: ConcurrencySweep = { sequence: ++this._concurrencySweepSequence };
+
     const stats = {
       streamCallbacks: 0,
       processedKeys: 0,
@@ -4861,6 +5230,7 @@ export class RunQueue {
       stream.pause();
 
       if (this.abortController.signal.aborted) {
+        sweep.incomplete = true;
         stream.destroy();
         return;
       }
@@ -4886,11 +5256,14 @@ export class RunQueue {
       // (a DB query in the engine) doesn't burst.
       processing = (async () => {
         for (let i = 0; i < uniqueKeys.length; i += SWEEPER_SET_CONCURRENCY) {
-          await Promise.allSettled(
+          const results = await Promise.allSettled(
             uniqueKeys
               .slice(i, i + SWEEPER_SET_CONCURRENCY)
-              .map((key) => this.processConcurrencySet(key))
+              .map((key) => this.processConcurrencySet(key, sweep))
           );
+          if (results.some((result) => result.status === "rejected")) {
+            sweep.incomplete = true;
+          }
         }
       })().finally(() => {
         stream.resume();
@@ -4899,10 +5272,20 @@ export class RunQueue {
       await processing;
     });
 
-    return promise;
+    const result = await promise;
+
+    const onSweepComplete = this.options.concurrencySweeper?.onSweepComplete;
+    if (onSweepComplete) {
+      const [error] = await tryCatch(onSweepComplete(sweep));
+      if (error) {
+        this.logger.error("Concurrency sweep completion handler failed", { error });
+      }
+    }
+
+    return result;
   }
 
-  private async processConcurrencySet(concurrencyKey: string) {
+  private async processConcurrencySet(concurrencyKey: string, sweep: ConcurrencySweep) {
     const stream = this.redis.sscanStream(concurrencyKey, {
       count: 100,
     });
@@ -4928,6 +5311,7 @@ export class RunQueue {
       stream.pause();
 
       if (this.abortController.signal.aborted) {
+        sweep.incomplete = true;
         stream.destroy();
         return;
       }
@@ -4940,10 +5324,11 @@ export class RunQueue {
       const deduplicatedRunIds = Array.from(new Set(runIds));
 
       const [processError] = await tryCatch(
-        this.processCurrentConcurrencyRunIds(concurrencyKey, deduplicatedRunIds)
+        this.processCurrentConcurrencyRunIds(concurrencyKey, deduplicatedRunIds, sweep)
       );
 
       if (processError) {
+        sweep.incomplete = true;
         this.logger.error("Error processing concurrency set", {
           concurrencyKey,
           runIds,
@@ -4961,7 +5346,11 @@ export class RunQueue {
     return promise;
   }
 
-  private async processCurrentConcurrencyRunIds(concurrencyKey: string, runIds: string[]) {
+  private async processCurrentConcurrencyRunIds(
+    concurrencyKey: string,
+    runIds: string[],
+    sweep: ConcurrencySweep
+  ) {
     this.logger.debug("Processing concurrency set with runs", {
       concurrencyKey,
       runIds: runIds.slice(0, 5),
@@ -4969,7 +5358,7 @@ export class RunQueue {
     });
 
     // Call the callback to determine which runs are completed
-    const completedRuns = await this.options.concurrencySweeper?.callback(runIds);
+    const completedRuns = await this.options.concurrencySweeper?.callback(runIds, sweep);
 
     if (!completedRuns) {
       this.logger.debug("No completed runs found in concurrency set", { concurrencyKey });
@@ -5076,6 +5465,123 @@ export class RunQueue {
       skipDequeueProcessing: true,
       removeFromWorkerQueue: false,
     });
+  }
+
+  /**
+   * Reports whether a run is stranded: its message exists and holds a slot on its queue, but is on
+   * neither the queue nor its worker queue. A dequeue that fails after popping the run (the process
+   * dies, Redis refuses a write) leaves it like this, and nothing else requeues it.
+   *
+   * A healthy dequeue looks the same between its pop and taking the run lock, so the first sighting
+   * only records the run as a suspect. It is confirmed once it is still stranded `confirmAfterMs`
+   * later. A suspect is keyed by snapshot, so a later dequeue of the run starts a new sighting.
+   */
+  public async checkStrandedMessage({
+    orgId,
+    messageId,
+    snapshotId,
+    confirmAfterMs,
+  }: {
+    orgId: string;
+    messageId: string;
+    snapshotId: string;
+    confirmAfterMs: number;
+  }): Promise<"stranded" | "suspect" | "not_stranded" | "unknown"> {
+    const message = await this.readMessage(orgId, messageId);
+    if (!message) {
+      return "not_stranded";
+    }
+
+    const messageKey = this.keys.messageKey(orgId, messageId);
+    const now = Date.now();
+    const [result, workerQueueLength] = await this.redis.checkStrandedMessage(
+      messageKey,
+      this.keys.queueCurrentConcurrencyKeyFromQueue(message.queue),
+      message.queue,
+      this.keys.workerQueueKey(this.#getWorkerQueueFromMessage(message)),
+      this.keys.strandedSuspectsKey(),
+      this.keys.workerQueueKey(
+        message.version === "2" ? message.workerQueue : this.#getWorkerQueueFromMessage(message)
+      ),
+      messageId,
+      messageKey,
+      `${messageId}:${snapshotId}`,
+      String(now),
+      String(confirmAfterMs),
+      String(STRANDED_SUSPECT_RETENTION_MS),
+      String(STRANDED_CHECK_MAX_WORKER_QUEUE_LENGTH)
+    );
+
+    switch (result) {
+      case 1:
+        return "suspect";
+      case 2:
+        return "stranded";
+      case 3:
+        this._strandedCheckUnknown.record(Number(workerQueueLength));
+        return "unknown";
+      default:
+        return "not_stranded";
+    }
+  }
+
+  /**
+   * What a new sweep needs to budget its stranded-run checks, in one round trip: the run ids of the
+   * oldest `limit` suspects (seen stranded once, not yet confirmed; the oldest are closest to
+   * confirmation), and the candidate count of the last completed sweep on any process, if known.
+   */
+  public async readStrandedSweepState(
+    limit: number
+  ): Promise<{ suspects: Map<string, string>; lastSweepCandidates: number | undefined }> {
+    const results = await this.redis
+      .pipeline()
+      .zremrangebyscore(
+        this.keys.strandedSuspectsKey(),
+        "-inf",
+        Date.now() - STRANDED_SUSPECT_RETENTION_MS
+      )
+      .zrangebyscore(this.keys.strandedSuspectsKey(), "-inf", "+inf", "LIMIT", 0, limit)
+      .get(this.keys.strandedSweepCandidatesKey())
+      .exec();
+    if (!results) {
+      throw new Error("Stranded sweep state pipeline returned no results");
+    }
+    const [[expireError], [suspectsError, members], [countError, count]] = results as [
+      [Error | null, number],
+      [Error | null, string[]],
+      [Error | null, string | null],
+    ];
+    if (expireError) throw expireError;
+    if (suspectsError) throw suspectsError;
+    if (countError) throw countError;
+
+    const lastSweepCandidates = count === null ? undefined : Number(count);
+    return {
+      // Members are `${runId}:${snapshotId}`; keyed by run id.
+      suspects: new Map(members.map((member) => [member.slice(0, member.indexOf(":")), member])),
+      lastSweepCandidates: Number.isFinite(lastSweepCandidates) ? lastSweepCandidates : undefined,
+    };
+  }
+
+  /** Records a completed sweep's stranded-run candidate count, for the next sweep on any process. */
+  public async recordStrandedSweepCandidates(candidates: number): Promise<void> {
+    await this.redis.set(
+      this.keys.strandedSweepCandidatesKey(),
+      String(candidates),
+      "EX",
+      STRANDED_SWEEP_CANDIDATES_TTL_SECONDS
+    );
+  }
+
+  /** Forgets a stranded-run suspect, once the run has been requeued. */
+  public async clearStrandedSuspect(messageId: string, snapshotId: string) {
+    await this.redis.zrem(this.keys.strandedSuspectsKey(), `${messageId}:${snapshotId}`);
+  }
+
+  /** Forgets stranded-run suspects by member (`${runId}:${snapshotId}`), as read by `readStrandedSweepState`. */
+  public async clearStrandedSuspectMembers(members: string[]) {
+    if (members.length === 0) return;
+    await this.redis.zrem(this.keys.strandedSuspectsKey(), ...members);
   }
 
   async #dequeueMessageFromKey(messageKey: string) {
@@ -5292,7 +5798,10 @@ if enableFastPath == '1' then
           end
         end
 
-        if totalAllowsFastPath and gatesAllowFastPath then
+        -- Push first, and take the slot only if the push succeeded: Redis keeps a script's
+        -- earlier writes when a later command fails, so a refused push after the SADDs would
+        -- leave the run holding a slot on no queue. A refused push falls through to the slow path.
+        if totalAllowsFastPath and gatesAllowFastPath and type(redis.pcall('RPUSH', workerQueueKey, messageKeyValue)) == 'number' then
           redis.call('SET', messageKey, messageData)
           redis.call('SADD', queueCurrentConcurrencyKey, messageId)
           redis.call('SADD', envCurrentConcurrencyKey, messageId)
@@ -5302,7 +5811,6 @@ if enableFastPath == '1' then
           if gateMsg then
             __gatesAcquire(keyPrefix, gateMsg, messageId)
           end
-          redis.call('RPUSH', workerQueueKey, messageKeyValue)
 ${QUEUE_METRICS_ENQUEUE_FASTPATH_GAUGE_LUA}
           return __qmret(1)
         end
@@ -5442,7 +5950,10 @@ if enableFastPath == '1' then
           end
         end
 
-        if totalAllowsFastPath and gatesAllowFastPath then
+        -- Push first, and take the slot only if the push succeeded: Redis keeps a script's
+        -- earlier writes when a later command fails, so a refused push after the SADDs would
+        -- leave the run holding a slot on no queue. A refused push falls through to the slow path.
+        if totalAllowsFastPath and gatesAllowFastPath and type(redis.pcall('RPUSH', workerQueueKey, messageKeyValue)) == 'number' then
           redis.call('SET', messageKey, messageData)
           redis.call('SADD', queueCurrentConcurrencyKey, messageId)
           redis.call('SADD', envCurrentConcurrencyKey, messageId)
@@ -5452,7 +5963,6 @@ if enableFastPath == '1' then
           if gateMsg then
             __gatesAcquire(keyPrefix, gateMsg, messageId)
           end
-          redis.call('RPUSH', workerQueueKey, messageKeyValue)
 ${QUEUE_METRICS_ENQUEUE_FASTPATH_GAUGE_LUA}
         -- Skip TTL sorted set: the expireRun worker job handles TTL expiry independently
           return __qmret(1)
@@ -5503,223 +6013,8 @@ return __qmret(0)
       `,
     });
 
-    // CK-aware enqueue: adds to CK index + master queue with :ck:* member.
-    // Same fast-path logic as enqueueMessage. For CK queues, the fast-path checks the
-    // per-CK sub-queue for available messages and the per-CK concurrency limit.
-    defineCommand("enqueueMessageCk", {
-      numberOfKeys: 13,
-      lua: `
-local masterQueueKey = KEYS[1]
-local queueKey = KEYS[2]
-local messageKey = KEYS[3]
-local queueCurrentConcurrencyKey = KEYS[4]
-local envCurrentConcurrencyKey = KEYS[5]
-local queueCurrentDequeuedKey = KEYS[6]
-local envCurrentDequeuedKey = KEYS[7]
-local envQueueKey = KEYS[8]
-local ckIndexKey = KEYS[9]
--- Fast-path keys (KEYS 10-13)
-local workerQueueKey = KEYS[10]
-local queueConcurrencyLimitKey = KEYS[11]
-local envConcurrencyLimitKey = KEYS[12]
-local envConcurrencyLimitBurstFactorKey = KEYS[13]
-
-local queueName = ARGV[1]
-local messageId = ARGV[2]
-local messageData = ARGV[3]
-local messageScore = ARGV[4]
-local ckWildcardName = ARGV[5]
--- Fast-path args (ARGV 6-10)
-local messageKeyValue = ARGV[6]
-local defaultEnvConcurrencyLimit = ARGV[7]
-local defaultEnvConcurrencyBurstFactor = ARGV[8]
-local currentTime = ARGV[9]
-local enableFastPath = ARGV[10]
-
-${QUEUE_METRICS_GAUGE_PRELUDE}
-
--- Fast path: check if we can skip the queue and go directly to worker queue
-if enableFastPath == '1' then
-  local available = redis.call('ZRANGEBYSCORE', queueKey, '-inf', currentTime, 'LIMIT', 0, 1)
-  if #available == 0 then
-    local envCurrent = tonumber(redis.call('SCARD', envCurrentConcurrencyKey) or '0')
-    local envLimit = tonumber(redis.call('GET', envConcurrencyLimitKey) or defaultEnvConcurrencyLimit)
-    local envBurstFactor = tonumber(redis.call('GET', envConcurrencyLimitBurstFactorKey) or defaultEnvConcurrencyBurstFactor)
-    local envLimitWithBurst = math.floor(envLimit * envBurstFactor)
-
-    if envCurrent < envLimitWithBurst then
-      -- For CK queues, check per-CK concurrency (same key as queue concurrency)
-      local queueCurrent = tonumber(redis.call('SCARD', queueCurrentConcurrencyKey) or '0')
-      local queueLimit = math.min(
-        tonumber(redis.call('GET', queueConcurrencyLimitKey) or '1000000'),
-        envLimit
-      )
-
-      if queueCurrent < queueLimit then
-        redis.call('SET', messageKey, messageData)
-        redis.call('SADD', queueCurrentConcurrencyKey, messageId)
-        redis.call('SADD', envCurrentConcurrencyKey, messageId)
-        redis.call('RPUSH', workerQueueKey, messageKeyValue)
-${QUEUE_METRICS_CK_ENQUEUE_FASTPATH_GAUGE_LUA}
-        return __qmret(1)
-      end
-    end
-  end
-end
-
--- Slow path: normal enqueue
--- Write the message to the message key
-redis.call('SET', messageKey, messageData)
-
--- Add the message to the CK-specific queue
-redis.call('ZADD', queueKey, messageScore, messageId)
-
--- Add the message to the env queue
-redis.call('ZADD', envQueueKey, messageScore, messageId)
-
--- Rebalance CK index
-local earliest = redis.call('ZRANGE', queueKey, 0, 0, 'WITHSCORES')
-if #earliest > 0 then
-  redis.call('ZADD', ckIndexKey, earliest[2], queueName)
-end
-
--- Rebalance master queue with ck:* member
-local earliestIdx = redis.call('ZRANGE', ckIndexKey, 0, 0, 'WITHSCORES')
-if #earliestIdx > 0 then
-  redis.call('ZADD', masterQueueKey, earliestIdx[2], ckWildcardName)
-end
-
--- Remove old-format entry from master queue (transition cleanup). Skipped when the
--- variant name IS the wildcard: a concurrency key of '*' produces a queue key identical
--- to the wildcard member, so an unguarded ZREM here deletes the entry the rebalance just
--- wrote and strands every concurrency key on this base queue.
-if queueName ~= ckWildcardName then
-  redis.call('ZREM', masterQueueKey, queueName)
-end
-
--- Update the concurrency keys
-redis.call('SREM', queueCurrentConcurrencyKey, messageId)
-redis.call('SREM', envCurrentConcurrencyKey, messageId)
-redis.call('SREM', queueCurrentDequeuedKey, messageId)
-redis.call('SREM', envCurrentDequeuedKey, messageId)
-${QUEUE_METRICS_CK_ENQUEUE_GAUGE_LUA}
-
-return __qmret(0)
-      `,
-    });
-
-    // CK-aware enqueue with TTL tracking. Combines CK and TTL behavior with fast path.
-    // On fast path: skips both the CK sub-queue and TTL sorted set.
-    defineCommand("enqueueMessageWithTtlCk", {
-      numberOfKeys: 14,
-      lua: `
-local masterQueueKey = KEYS[1]
-local queueKey = KEYS[2]
-local messageKey = KEYS[3]
-local queueCurrentConcurrencyKey = KEYS[4]
-local envCurrentConcurrencyKey = KEYS[5]
-local queueCurrentDequeuedKey = KEYS[6]
-local envCurrentDequeuedKey = KEYS[7]
-local envQueueKey = KEYS[8]
-local ttlQueueKey = KEYS[9]
-local ckIndexKey = KEYS[10]
--- Fast-path keys (KEYS 11-14)
-local workerQueueKey = KEYS[11]
-local queueConcurrencyLimitKey = KEYS[12]
-local envConcurrencyLimitKey = KEYS[13]
-local envConcurrencyLimitBurstFactorKey = KEYS[14]
-
-local queueName = ARGV[1]
-local messageId = ARGV[2]
-local messageData = ARGV[3]
-local messageScore = ARGV[4]
-local ttlMember = ARGV[5]
-local ttlScore = ARGV[6]
-local ckWildcardName = ARGV[7]
--- Fast-path args (ARGV 8-12)
-local messageKeyValue = ARGV[8]
-local defaultEnvConcurrencyLimit = ARGV[9]
-local defaultEnvConcurrencyBurstFactor = ARGV[10]
-local currentTime = ARGV[11]
-local enableFastPath = ARGV[12]
-
-${QUEUE_METRICS_GAUGE_PRELUDE}
-
--- Fast path: check if we can skip the queue and go directly to worker queue
-if enableFastPath == '1' then
-  local available = redis.call('ZRANGEBYSCORE', queueKey, '-inf', currentTime, 'LIMIT', 0, 1)
-  if #available == 0 then
-    local envCurrent = tonumber(redis.call('SCARD', envCurrentConcurrencyKey) or '0')
-    local envLimit = tonumber(redis.call('GET', envConcurrencyLimitKey) or defaultEnvConcurrencyLimit)
-    local envBurstFactor = tonumber(redis.call('GET', envConcurrencyLimitBurstFactorKey) or defaultEnvConcurrencyBurstFactor)
-    local envLimitWithBurst = math.floor(envLimit * envBurstFactor)
-
-    if envCurrent < envLimitWithBurst then
-      local queueCurrent = tonumber(redis.call('SCARD', queueCurrentConcurrencyKey) or '0')
-      local queueLimit = math.min(
-        tonumber(redis.call('GET', queueConcurrencyLimitKey) or '1000000'),
-        envLimit
-      )
-
-      if queueCurrent < queueLimit then
-        redis.call('SET', messageKey, messageData)
-        redis.call('SADD', queueCurrentConcurrencyKey, messageId)
-        redis.call('SADD', envCurrentConcurrencyKey, messageId)
-        redis.call('RPUSH', workerQueueKey, messageKeyValue)
-${QUEUE_METRICS_CK_ENQUEUE_FASTPATH_GAUGE_LUA}
-        -- Skip TTL sorted set: the expireRun worker job handles TTL expiry independently
-        return __qmret(1)
-      end
-    end
-  end
-end
-
--- Slow path: normal enqueue
--- Write the message to the message key
-redis.call('SET', messageKey, messageData)
-
--- Add the message to the CK-specific queue
-redis.call('ZADD', queueKey, messageScore, messageId)
-
--- Add the message to the env queue
-redis.call('ZADD', envQueueKey, messageScore, messageId)
-
--- Add to TTL sorted set
-redis.call('ZADD', ttlQueueKey, ttlScore, ttlMember)
-
--- Rebalance CK index
-local earliest = redis.call('ZRANGE', queueKey, 0, 0, 'WITHSCORES')
-if #earliest > 0 then
-  redis.call('ZADD', ckIndexKey, earliest[2], queueName)
-end
-
--- Rebalance master queue with ck:* member
-local earliestIdx = redis.call('ZRANGE', ckIndexKey, 0, 0, 'WITHSCORES')
-if #earliestIdx > 0 then
-  redis.call('ZADD', masterQueueKey, earliestIdx[2], ckWildcardName)
-end
-
--- Remove old-format entry from master queue (transition cleanup). Skipped when the
--- variant name IS the wildcard: a concurrency key of '*' produces a queue key identical
--- to the wildcard member, so an unguarded ZREM here deletes the entry the rebalance just
--- wrote and strands every concurrency key on this base queue.
-if queueName ~= ckWildcardName then
-  redis.call('ZREM', masterQueueKey, queueName)
-end
-
--- Update the concurrency keys
-redis.call('SREM', queueCurrentConcurrencyKey, messageId)
-redis.call('SREM', envCurrentConcurrencyKey, messageId)
-redis.call('SREM', queueCurrentDequeuedKey, messageId)
-redis.call('SREM', envCurrentDequeuedKey, messageId)
-${QUEUE_METRICS_CK_ENQUEUE_GAUGE_LUA}
-
-return __qmret(0)
-      `,
-    });
-
-    // Tracked variants of the CK enqueue scripts. Identical to the originals except
-    // they maintain a per-base-queue `lengthCounter` so the trigger-time queue-length
+    // CK-aware enqueue: adds to the CK index + master queue with a :ck:* member, with the
+    // same fast path as enqueueMessage. These also maintain a per-base-queue `lengthCounter` so the trigger-time queue-length
     // cap and the dashboard's "Queued" column can see the true aggregate across all
     // CK variants. The counter is lazy-initialized inside the script the first time
     // a CK enqueue touches a base queue by summing ZCARDs across the existing
@@ -5832,7 +6127,11 @@ for i, member in ipairs(expiredMembers) do
         if #earliest == 0 then
           redis.call('ZREM', ckIndexKey, rawQueueKey)
         else
-          redis.call('ZADD', ckIndexKey, earliest[2], rawQueueKey)
+          -- Keep a refused worker queue push's retry deadline, or this cancels its backoff.
+          local indexScore = tonumber(earliest[2])
+          local retryAt = tonumber(redis.call('GET', keyPrefix .. '${CK_PUSH_RETRY_KEY_PREFIX}' .. rawQueueKey))
+          if retryAt and retryAt > indexScore then indexScore = retryAt end
+          redis.call('ZADD', ckIndexKey, indexScore, rawQueueKey)
         end
       end
 
@@ -5971,7 +6270,11 @@ for i, member in ipairs(expiredMembers) do
         if #earliest == 0 then
           redis.call('ZREM', ckIndexKey, rawQueueKey)
         else
-          redis.call('ZADD', ckIndexKey, earliest[2], rawQueueKey)
+          -- Keep a refused worker queue push's retry deadline, or this cancels its backoff.
+          local indexScore = tonumber(earliest[2])
+          local retryAt = tonumber(redis.call('GET', keyPrefix .. '${CK_PUSH_RETRY_KEY_PREFIX}' .. rawQueueKey))
+          if retryAt and retryAt > indexScore then indexScore = retryAt end
+          redis.call('ZADD', ckIndexKey, indexScore, rawQueueKey)
         end
       end
 
@@ -6030,6 +6333,7 @@ local reconcileEnabled = ARGV[10] == '1'
 local reconcileScanCount = tonumber(ARGV[11]) or 100
 local reconcileLockTtl = tonumber(ARGV[12]) or 10
 local reconcileMaxPasses = tonumber(ARGV[13]) or 2
+${workerQueuePushLua(14, 15)}
 ${QUEUE_METRICS_GAUGE_PRELUDE}
 ${gatesLua}
 local __reconcile = __reconcileNew(reconcileEnabled, reconcileScanCount, reconcileLockTtl, reconcileMaxPasses)
@@ -6046,6 +6350,7 @@ do
     __qmsample()
     local reply = __qmret_inner(r)
     reply[3] = __reconcileReply(__reconcile)
+    reply[4] = __wqPushFailuresReply()
     return reply
   end
 end
@@ -6140,7 +6445,7 @@ for i = 1, #messages, 2 do
               gatesAllow = __gatesHaveCapacity(keyPrefix, messageData, messageId, envConcurrencyLimit, messageKeyPrefix, __reconcile, concurrencyKeyLimitsEnabled)
             end
 
-            if gatesAllow then
+            if gatesAllow and __pushToWorkerQueue(messageData, messageId) then
               local removedFromQueue = redis.call('ZREM', queueKey, messageId)
               redis.call('ZREM', envQueueKey, messageId)
               if removedFromQueue == 1 then
@@ -6165,6 +6470,8 @@ for i = 1, #messages, 2 do
               table.insert(results, messagePayload)
 
               dequeuedCount = dequeuedCount + 1
+            elseif gatesAllow then
+              __deferRefusedRun(queueKey, envQueueKey, messageId, currentTime)
             end
         end
     else
@@ -6190,157 +6497,7 @@ return __qmret(results)
       `,
     });
 
-    // CK-aware dequeue: iterates CK sub-queues from CK index
-    defineCommand("dequeueMessagesFromCkQueue", {
-      numberOfKeys: 9,
-      lua: `
-local ckIndexKey = KEYS[1]
-local queueConcurrencyLimitKey = KEYS[2]
-local envConcurrencyLimitKey = KEYS[3]
-local envConcurrencyLimitBurstFactorKey = KEYS[4]
-local envCurrentConcurrencyKey = KEYS[5]
-local messageKeyPrefix = KEYS[6]
-local envQueueKey = KEYS[7]
-local masterQueueKey = KEYS[8]
-local ttlQueueKey = KEYS[9]
-
-local ckWildcardName = ARGV[1]
-local currentTime = tonumber(ARGV[2])
-local defaultEnvConcurrencyLimit = ARGV[3]
-local defaultEnvConcurrencyBurstFactor = ARGV[4]
-local keyPrefix = ARGV[5]
-local maxCount = tonumber(ARGV[6] or '1')
-
--- Check env concurrency
-local envCurrentConcurrency = tonumber(redis.call('SCARD', envCurrentConcurrencyKey) or '0')
-local envConcurrencyLimit = tonumber(redis.call('GET', envConcurrencyLimitKey) or defaultEnvConcurrencyLimit)
-local envConcurrencyLimitBurstFactor = tonumber(redis.call('GET', envConcurrencyLimitBurstFactorKey) or defaultEnvConcurrencyBurstFactor)
-local envConcurrencyLimitWithBurstFactor = math.floor(envConcurrencyLimit * envConcurrencyLimitBurstFactor)
-
-if envCurrentConcurrency >= envConcurrencyLimitWithBurstFactor then
-  return nil
-end
-
--- Get base queue concurrency limit
-local queueConcurrencyLimit = math.min(tonumber(redis.call('GET', queueConcurrencyLimitKey) or '1000000'), envConcurrencyLimit)
-
--- Calculate env available capacity
-local envAvailableCapacity = envConcurrencyLimitWithBurstFactor - envCurrentConcurrency
-local actualMaxCount = math.min(maxCount, envAvailableCapacity)
-
-if actualMaxCount <= 0 then
-  return nil
-end
-
--- Get CK sub-queues from CK index with scores <= currentTime
-local ckQueues = redis.call('ZRANGEBYSCORE', ckIndexKey, '-inf', tostring(currentTime), 'LIMIT', 0, actualMaxCount * 3)
-
-if #ckQueues == 0 then
-  -- Rebalance master queue in case CK index has future-scored entries
-  local anyIdx = redis.call('ZRANGE', ckIndexKey, 0, 0, 'WITHSCORES')
-  if #anyIdx == 0 then
-    redis.call('ZREM', masterQueueKey, ckWildcardName)
-  else
-    redis.call('ZADD', masterQueueKey, anyIdx[2], ckWildcardName)
-  end
-  return nil
-end
-
-local results = {}
-local dequeuedCount = 0
-
-for _, ckQueueName in ipairs(ckQueues) do
-  if dequeuedCount >= actualMaxCount then
-    break
-  end
-
-  local fullQueueKey = keyPrefix .. ckQueueName
-
-  -- Check CK-specific concurrency
-  local ckConcurrencyKey = fullQueueKey .. ':currentConcurrency'
-  local ckCurrentConcurrency = tonumber(redis.call('SCARD', ckConcurrencyKey) or '0')
-
-  if ckCurrentConcurrency < queueConcurrencyLimit then
-    -- Try to dequeue one message from this CK sub-queue
-    local messages = redis.call('ZRANGEBYSCORE', fullQueueKey, '-inf', tostring(currentTime), 'WITHSCORES', 'LIMIT', 0, 1)
-
-    if #messages >= 2 then
-      local messageId = messages[1]
-      local messageScore = messages[2]
-
-      local messageKey = messageKeyPrefix .. messageId
-      local messagePayload = redis.call('GET', messageKey)
-
-      if messagePayload then
-        local messageData = cjson.decode(messagePayload)
-        local ttlExpiresAt = messageData and messageData.ttlExpiresAt
-
-        if ttlExpiresAt and ttlExpiresAt <= currentTime then
-          -- TTL expired - remove from queues and (re-)register the TTL entry
-          -- so the TTL consumer can discover and properly expire the run
-          redis.call('ZREM', fullQueueKey, messageId)
-          redis.call('ZREM', envQueueKey, messageId)
-          if ttlQueueKey and ttlQueueKey ~= '' then
-            local ttlMember = ckQueueName .. '|' .. messageId .. '|' .. (messageData.orgId or '')
-            redis.call('ZADD', ttlQueueKey, ttlExpiresAt, ttlMember)
-          end
-        else
-          -- Dequeue normally
-          redis.call('ZREM', fullQueueKey, messageId)
-          redis.call('ZREM', envQueueKey, messageId)
-          redis.call('SADD', ckConcurrencyKey, messageId)
-          redis.call('SADD', envCurrentConcurrencyKey, messageId)
-
-          -- Remove from TTL set if applicable
-          if ttlQueueKey and ttlQueueKey ~= '' and ttlExpiresAt then
-            local ttlMember = ckQueueName .. '|' .. messageId .. '|' .. (messageData.orgId or '')
-            redis.call('ZREM', ttlQueueKey, ttlMember)
-          end
-
-          table.insert(results, messageId)
-          table.insert(results, messageScore)
-          table.insert(results, messagePayload)
-
-          dequeuedCount = dequeuedCount + 1
-        end
-      else
-        -- Stale entry
-        redis.call('ZREM', fullQueueKey, messageId)
-        redis.call('ZREM', envQueueKey, messageId)
-      end
-
-      -- Rebalance CK index for this sub-queue
-      local earliest = redis.call('ZRANGE', fullQueueKey, 0, 0, 'WITHSCORES')
-      if #earliest == 0 then
-        redis.call('ZREM', ckIndexKey, ckQueueName)
-      else
-        redis.call('ZADD', ckIndexKey, earliest[2], ckQueueName)
-      end
-    else
-      -- No messages available in score range, update CK index
-      local any = redis.call('ZRANGE', fullQueueKey, 0, 0, 'WITHSCORES')
-      if #any == 0 then
-        redis.call('ZREM', ckIndexKey, ckQueueName)
-      else
-        redis.call('ZADD', ckIndexKey, any[2], ckQueueName)
-      end
-    end
-  end
-end
-
--- Rebalance master queue
-local earliestIdx = redis.call('ZRANGE', ckIndexKey, 0, 0, 'WITHSCORES')
-if #earliestIdx == 0 then
-  redis.call('ZREM', masterQueueKey, ckWildcardName)
-else
-  redis.call('ZADD', masterQueueKey, earliestIdx[2], ckWildcardName)
-end
-
-return results
-      `,
-    });
-
-    // Tracked variant: same as dequeueMessagesFromCkQueue plus DECR of the
+    // CK-aware dequeue: iterates CK sub-queues from the CK index, with DECR of the
     // per-base-queue lengthCounter for every message removed from a CK variant
     // (normal dequeue, TTL-expired, or stale-orphan path — all of which were
     // counted at enqueue time).
@@ -6384,6 +6541,7 @@ local reconcileMaxPasses = tonumber(ARGV[13]) or 2
 -- Skip-ahead: how many candidate windows a call may read when gate-blocked sub-queues do
 -- not count against the window. 0 leaves the read and the window as they were.
 local skipAheadMult = tonumber(ARGV[14]) or 0
+${workerQueuePushLua(15, 16)}
 local __hints = nil
 if skipAheadMult > 0 and gatesEnabled then __hints = {} end
 local RECONCILE_SCAN_PASSES = 6
@@ -6398,15 +6556,61 @@ ${gatesLua}${parkLua(`
 -- parkMaxMs and no later than its head's TTL, where parked is how many sub-queues of this
 -- queue are not yet due (counted once a call). It also waits on its pool (see __poolWake).
 -- A block with no pool to wait on, or at a pool its own check just pruned, keeps the 1s retry.
-local parkRate, parkMaxMs = tonumber(ARGV[15]), tonumber(ARGV[16])
+-- So does a block on a queue with fewer than parkRate sub-queues waiting or being read, unless its pool is
+-- busy: its park would be the 1s floor, the retry's own length, so it records no waiter and runs
+-- the retry's one command. A pool is busy for 1-2 * parkMaxMs after its last park at or above the
+-- rate (its parkBusy marker, which wakes never remove), so the last keys of a draining backlog
+-- keep being woken as slots free. Parks below the rate do not extend the marker or the waiters'
+-- expiry, so a pool returns to the retry once that backlog is over.
+local parkRate, parkMaxMs = tonumber(ARGV[17]), tonumber(ARGV[18])
 local parkedCount = nil
-local function __park(candidate, ckQueueName, messageScore)
+local poolBusy = {}
+local envMarked = {}
+local function __park(candidate, ckQueueName, messageScore, dueUnread)
   if not __parkPool then
     redis.call('ZADD', ckIndexKey, currentTime + 1000, ckQueueName)
     return
   end
   if parkedCount == nil then
-    parkedCount = redis.call('ZCOUNT', ckIndexKey, '(' .. currentTime, '+inf')
+    -- The sub-queues this call read and has not handled yet are due, and may be blocked too.
+    -- Count them, or a burst blocked all at once never reaches the rate: its retries all come
+    -- due together, so the not-yet-due count stays near zero. Those it has handled are counted
+    -- by the ZCOUNT once a backoff or park moved them into the future, so are left out here.
+    -- Counting runnable ones too only errs towards parking.
+    parkedCount = redis.call('ZCOUNT', ckIndexKey, '(' .. currentTime, '+inf') + dueUnread
+  end
+  local belowRate = parkedCount < parkRate
+  local busyKey = __parkBusyKey(__parkPool)
+  if belowRate then
+    local busy = poolBusy[busyKey]
+    if busy == nil then
+      busy = redis.call('EXISTS', busyKey) == 1
+      poolBusy[busyKey] = busy
+    end
+    if not busy then
+      -- The retry, no later than the head's TTL, as a park would be.
+      local retryAt = currentTime + 1000
+      if type(__parkTtl) == 'number' and __parkTtl > 0 and __parkTtl < retryAt then retryAt = __parkTtl end
+      redis.call('ZADD', ckIndexKey, retryAt, ckQueueName)
+      return
+    end
+  elseif poolBusy[busyKey] == nil then
+    -- Once per pool a call, and only once less than one longest park is left, so a busy pool's
+    -- marker is rewritten about once a longest park, not on every park. It never shortens the
+    -- marker, and a pool stays busy for one to two longest parks after its last park here.
+    if redis.call('PTTL', busyKey) < parkMaxMs then
+      redis.call('SET', busyKey, '1', 'PX', 2 * parkMaxMs)
+    end
+    poolBusy[busyKey] = true
+  end
+  -- Once per environment a call: mark it parked, never shortening the mark.
+  local parkedKey = __envParkedKey(__parkPool)
+  if parkedKey and not envMarked[parkedKey] then
+    if redis.call('PTTL', parkedKey) < 2 * parkMaxMs then
+      redis.call('SET', parkedKey, '1', 'PX', 2 * parkMaxMs)
+    end
+    envMarked[parkedKey] = true
+    __envParked[parkedKey] = true
   end
   local parkMs = math.min(parkMaxMs, math.max(1000, math.floor(parkedCount * 1000 / parkRate)))
   -- Spread above the 1s floor, +-25% by candidate, so one call's parks do not come due together.
@@ -6422,7 +6626,9 @@ local function __park(candidate, ckQueueName, messageScore)
       redis.call('ZREMRANGEBYRANK', waitersKey, 1000, -1)
     end
     -- Never shorten the expiry: keys parked under a longer max still need their waiter entry.
-    if redis.call('PTTL', waitersKey) < 2 * parkMaxMs then
+    -- A park below the rate lasts the 1s floor: it only gives waiters it created an expiry.
+    local ttl = redis.call('PTTL', waitersKey)
+    if (not belowRate and ttl < 2 * parkMaxMs) or ttl < 0 then
       redis.call('PEXPIRE', waitersKey, 2 * parkMaxMs)
     end
   end
@@ -6455,7 +6661,8 @@ do
     __qmsample()
     local reply = __qmret_inner(r)
     reply[3] = __reconcileReply(__reconcile)
-    if __skipExhausted then reply[4] = 1 end
+    reply[4] = __skipExhausted and 1 or 0
+    reply[5] = __wqPushFailuresReply()
     return reply
   end
 end
@@ -6547,6 +6754,8 @@ for candidate, ckQueueName in ipairs(ckQueues) do
 
   local fullQueueKey = keyPrefix .. ckQueueName
   local blockedByGates = false
+  -- Retry deadline of this variant's refused run, or false.
+  local pushRetryAt = false
 
   local ckConcurrencyKey = fullQueueKey .. ':currentConcurrency'
   local ckCurrentConcurrency = tonumber(redis.call('SCARD', ckConcurrencyKey) or '0')
@@ -6614,7 +6823,7 @@ for candidate, ckQueueName in ipairs(ckQueues) do
             totalAllows = alreadyInGroup or totalHeadroom > 0
           end
 
-          if gatesAllow and totalAllows then
+          if gatesAllow and totalAllows and __pushToWorkerQueue(messageData, messageId) then
             local removedFromQueue = redis.call('ZREM', fullQueueKey, messageId)
             redis.call('ZREM', envQueueKey, messageId)
             decrLengthCounter()
@@ -6643,6 +6852,10 @@ for candidate, ckQueueName in ipairs(ckQueues) do
             table.insert(results, messagePayload)
 
             dequeuedCount = dequeuedCount + 1
+          elseif gatesAllow and totalAllows then
+            -- Re-score the head too: an enqueue rebuilds the index score from the head, and
+            -- would otherwise undo the backoff below.
+            pushRetryAt = __deferRefusedRun(fullQueueKey, envQueueKey, messageId, currentTime)
           end
         end
       else
@@ -6653,7 +6866,13 @@ for candidate, ckQueueName in ipairs(ckQueues) do
       end
 
       if blockedByGates then
-        ${parkLua("__park(candidate, ckQueueName, messageScore)") || "redis.call('ZADD', ckIndexKey, currentTime + 1000, ckQueueName)"}
+        ${parkLua("__park(candidate, ckQueueName, messageScore, #ckQueues - candidate + 1)") || "redis.call('ZADD', ckIndexKey, currentTime + 1000, ckQueueName)"}
+      elseif pushRetryAt then
+        -- Same backoff as a blocked variant, so a refused push cannot pin the window. The index
+        -- takes the run's own deadline, so variants refused in one call keep their order. The
+        -- deadline is also kept on its own, so an enqueue into this variant keeps it.
+        redis.pcall('ZADD', ckIndexKey, pushRetryAt, ckQueueName)
+        redis.pcall('SET', keyPrefix .. '${CK_PUSH_RETRY_KEY_PREFIX}' .. ckQueueName, pushRetryAt, 'PX', pushRetryAt - currentTime)
       else
         local earliest = redis.call('ZRANGE', fullQueueKey, 0, 0, 'WITHSCORES')
         if #earliest == 0 then
@@ -7314,6 +7533,65 @@ return #ARGV / 2
       `,
     });
 
+    defineCommand("checkStrandedMessage", {
+      numberOfKeys: 6,
+      lua: `
+local messageKey = KEYS[1]
+local queueCurrentConcurrencyKey = KEYS[2]
+local queueKey = KEYS[3]
+local workerQueueKey = KEYS[4]
+local strandedSuspectsKey = KEYS[5]
+-- The fast-path enqueue pushes to the message's own worker queue, which a legacy override can
+-- differ from. Equal to workerQueueKey when there is no override.
+local fastPathWorkerQueueKey = KEYS[6]
+
+local messageId = ARGV[1]
+local messageKeyValue = ARGV[2]
+local suspectMember = ARGV[3]
+local now = tonumber(ARGV[4])
+local confirmAfterMs = tonumber(ARGV[5])
+local retentionMs = tonumber(ARGV[6])
+local maxWorkerQueueLength = tonumber(ARGV[7])
+
+redis.call('ZREMRANGEBYSCORE', strandedSuspectsKey, '-inf', now - retentionMs)
+
+local offQueue = redis.call('EXISTS', messageKey) == 1
+  and redis.call('SISMEMBER', queueCurrentConcurrencyKey, messageId) == 1
+  and not redis.call('ZSCORE', queueKey, messageId)
+
+if not offQueue then
+  redis.call('ZREM', strandedSuspectsKey, suspectMember)
+  return { 0 }
+end
+
+-- LPOS is O(list length). "Not in the worker queue" needs a full scan, so a list too long to scan
+-- is unknown (3), never stranded. Dropping the suspect restarts the confirmation window.
+local workerQueueKeys = { workerQueueKey }
+if fastPathWorkerQueueKey ~= workerQueueKey then
+  workerQueueKeys[2] = fastPathWorkerQueueKey
+end
+for _, key in ipairs(workerQueueKeys) do
+  local workerQueueLength = redis.call('LLEN', key)
+  if workerQueueLength > maxWorkerQueueLength then
+    redis.call('ZREM', strandedSuspectsKey, suspectMember)
+    return { 3, workerQueueLength }
+  end
+
+  if redis.call('LPOS', key, messageKeyValue) then
+    redis.call('ZREM', strandedSuspectsKey, suspectMember)
+    return { 0 }
+  end
+end
+
+redis.call('ZADD', strandedSuspectsKey, 'NX', now, suspectMember)
+local firstSeen = tonumber(redis.call('ZSCORE', strandedSuspectsKey, suspectMember))
+if now - firstSeen >= confirmAfterMs then
+  return { 2 }
+end
+return { 1 }
+      `,
+    });
+
     defineCommand("getMarkedRunsForAck", {
       numberOfKeys: 1,
       lua: `
@@ -7563,9 +7841,16 @@ declare module "@internal/redis" {
       reconcileScanCount: string,
       reconcileLockTtlSeconds: string,
       reconcileMaxPasses: string,
+      workerQueueOverrides: string,
+      workerQueueKeyPrefix: string,
       metricsEnabled: string,
-      callback?: Callback<[string[] | null, number[] | null, number[] | null]>
-    ): Result<[string[] | null, number[] | null, number[] | null], Context>;
+      callback?: Callback<
+        [string[] | null, number[] | null, number[] | null, [number, string] | null]
+      >
+    ): Result<
+      [string[] | null, number[] | null, number[] | null, [number, string] | null],
+      Context
+    >;
 
     dequeueMessageFromWorkerQueueNonBlocking(
       numberOfKeys: number,
@@ -7689,91 +7974,24 @@ declare module "@internal/redis" {
       callback?: Callback<string[]>
     ): Result<string[], Context>;
 
+    checkStrandedMessage(
+      messageKey: string,
+      queueCurrentConcurrencyKey: string,
+      queueKey: string,
+      workerQueueKey: string,
+      strandedSuspectsKey: string,
+      fastPathWorkerQueueKey: string,
+      messageId: string,
+      messageKeyValue: string,
+      suspectMember: string,
+      nowMs: string,
+      confirmAfterMs: string,
+      retentionMs: string,
+      maxWorkerQueueLength: string,
+      callback?: Callback<[number, number?]>
+    ): Result<[number, number?], Context>;
+
     // CK-aware commands
-    enqueueMessageCk(
-      //keys
-      masterQueueKey: string,
-      queue: string,
-      messageKey: string,
-      queueCurrentConcurrencyKey: string,
-      envCurrentConcurrencyKey: string,
-      queueCurrentDequeuedKey: string,
-      envCurrentDequeuedKey: string,
-      envQueueKey: string,
-      ckIndexKey: string,
-      workerQueueKey: string,
-      queueConcurrencyLimitKey: string,
-      envConcurrencyLimitKey: string,
-      envConcurrencyLimitBurstFactorKey: string,
-      //args
-      queueName: string,
-      messageId: string,
-      messageData: string,
-      messageScore: string,
-      ckWildcardName: string,
-      messageKeyValue: string,
-      defaultEnvConcurrencyLimit: string,
-      defaultEnvConcurrencyBurstFactor: string,
-      currentTime: string,
-      enableFastPath: string,
-      metricsEnabled: string,
-      callback?: Callback<[number, number[] | null]>
-    ): Result<[number, number[] | null], Context>;
-
-    enqueueMessageWithTtlCk(
-      //keys
-      masterQueueKey: string,
-      queue: string,
-      messageKey: string,
-      queueCurrentConcurrencyKey: string,
-      envCurrentConcurrencyKey: string,
-      queueCurrentDequeuedKey: string,
-      envCurrentDequeuedKey: string,
-      envQueueKey: string,
-      ttlQueueKey: string,
-      ckIndexKey: string,
-      workerQueueKey: string,
-      queueConcurrencyLimitKey: string,
-      envConcurrencyLimitKey: string,
-      envConcurrencyLimitBurstFactorKey: string,
-      //args
-      queueName: string,
-      messageId: string,
-      messageData: string,
-      messageScore: string,
-      ttlMember: string,
-      ttlScore: string,
-      ckWildcardName: string,
-      messageKeyValue: string,
-      defaultEnvConcurrencyLimit: string,
-      defaultEnvConcurrencyBurstFactor: string,
-      currentTime: string,
-      enableFastPath: string,
-      metricsEnabled: string,
-      callback?: Callback<[number, number[] | null]>
-    ): Result<[number, number[] | null], Context>;
-
-    dequeueMessagesFromCkQueue(
-      //keys
-      ckIndexKey: string,
-      queueConcurrencyLimitKey: string,
-      envConcurrencyLimitKey: string,
-      envConcurrencyLimitBurstFactorKey: string,
-      envCurrentConcurrencyKey: string,
-      messageKeyPrefix: string,
-      envQueueKey: string,
-      masterQueueKey: string,
-      ttlQueueKey: string,
-      //args
-      ckWildcardName: string,
-      currentTime: string,
-      defaultEnvConcurrencyLimit: string,
-      defaultEnvConcurrencyBurstFactor: string,
-      keyPrefix: string,
-      maxCount: string,
-      callback?: Callback<string[]>
-    ): Result<string[], Context>;
-
     acknowledgeMessageCk(
       // keys
       masterQueueKey: string,
@@ -7941,11 +8159,16 @@ declare module "@internal/redis" {
       reconcileLockTtlSeconds: string,
       reconcileMaxPasses: string,
       gateSkipAheadMultiplier: string,
+      workerQueueOverrides: string,
+      workerQueueKeyPrefix: string,
       // The parking variant takes the park rate and longest park before metricsEnabled.
       ...tail:
         | [metricsEnabled: string]
         | [gateParkRate: string, gateParkMaxMs: string, metricsEnabled: string]
-    ): Result<[string[] | null, number[] | null, number[] | null, number?], Context>;
+    ): Result<
+      [string[] | null, number[] | null, number[] | null, number?, ([number, string] | null)?],
+      Context
+    >;
 
     dequeueMessageFromKeyTracked(
       messageKey: string,

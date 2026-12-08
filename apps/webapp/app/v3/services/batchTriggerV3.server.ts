@@ -6,7 +6,8 @@ import type {
 import { packetRequiresOffloading, parsePacket } from "@trigger.dev/core/v3";
 import type { BatchTaskRun, TaskRunAttempt } from "@trigger.dev/database";
 import { isUniqueConstraintError, Prisma } from "@trigger.dev/database";
-import type { RunStore } from "@internal/run-store";
+import { MEMORYDB_SHARD_KEY, type RunStore } from "@internal/run-store";
+import { resolveShard } from "@trigger.dev/core/v3/isomorphic";
 import pMap from "p-map";
 import { z } from "zod";
 import type { PrismaClientOrTransaction } from "~/db.server";
@@ -25,6 +26,10 @@ import { resolveInheritedMintKind } from "~/v3/runOpsMigration/resolveInheritedM
 import { mintFriendlyIdForKind } from "~/v3/runOpsMigration/mintAnchoredRunFriendlyId.server";
 import { mintBatchFriendlyId } from "~/v3/runOpsMigration/mintBatchFriendlyId.server";
 import { resolveBatchParentRun } from "~/runEngine/services/resolveBatchParentRun.server";
+import {
+  refuseMemoryDbBatch,
+  refuseMemoryDbParentBatch,
+} from "~/v3/runOpsMigration/memoryDbRejection.server";
 import { batchTriggerWorker } from "../batchTriggerWorker.server";
 import { guardQueueSizeLimitsForEnv } from "../queueSizeLimits.server";
 import { downloadPacketFromObjectStore, uploadPacketToObjectStore } from "../objectStore.server";
@@ -32,6 +37,8 @@ import { isFinalAttemptStatus, isFinalRunStatus } from "../taskStatus";
 import { startActiveSpan } from "../tracer.server";
 import { BaseService, ServiceValidationError } from "./baseService.server";
 import { OutOfEntitlementError, TriggerTaskService } from "./triggerTask.server";
+import { stringifyPayload } from "~/runEngine/concerns/payloads.server";
+import { checkBatchContextDepth } from "~/runEngine/concerns/triggerContextDepth.server";
 
 const PROCESSING_BATCH_SIZE = 50;
 const IDEMPOTENCY_KEY_LOOKUP_CHUNK_SIZE = 50;
@@ -158,6 +165,18 @@ export class BatchTriggerV3Service extends BaseService {
               existingBatch.idempotencyKeyExpiresAt &&
               existingBatch.idempotencyKeyExpiresAt < new Date()
             ) {
+              // A batch of a MemoryDB parent is refused before the expired key is cleared; a parent
+              // that is not found keeps its look-up's answer.
+              if (body.parentRunId && resolveShard(body.parentRunId) === MEMORYDB_SHARD_KEY) {
+                await resolveBatchParentRun({
+                  runStore: this.runStore,
+                  environmentId: environment.id,
+                  parentRunId: body.parentRunId,
+                  resumeParentOnCompletion: false,
+                });
+                refuseMemoryDbParentBatch(body.parentRunId);
+              }
+
               logger.debug("[BatchTriggerV2][call] Idempotency key has expired", {
                 idempotencyKey: options.idempotencyKey,
                 batch: {
@@ -183,6 +202,12 @@ export class BatchTriggerV3Service extends BaseService {
               return this.#respondWithExistingBatch(existingBatch, environment);
             }
           }
+
+          // After the idempotency lookup, so an existing batch is still returned.
+          checkBatchContextDepth(body.items, {
+            environmentId: environment.id,
+            organizationId: environment.organizationId,
+          });
 
           const { id: batchInternalId, friendlyId: batchId } = await mintBatchFriendlyId({
             environment: {
@@ -244,6 +269,8 @@ export class BatchTriggerV3Service extends BaseService {
             parentRunId: body.parentRunId,
             resumeParentOnCompletion: false,
           });
+
+          refuseMemoryDbBatch(batchId);
 
           const runs = await this.#prepareRunData(environment, body, batchId);
 
@@ -987,7 +1014,11 @@ export class BatchTriggerV3Service extends BaseService {
     environment: AuthenticatedEnvironment
   ) {
     return await startActiveSpan("handlePayloadPacket()", async (span) => {
-      const packet = { data: JSON.stringify(payload), dataType: "application/json" };
+      // The whole items array (payloads and options), so name the items rather than the payload.
+      const packet = {
+        data: stringifyPayload(payload, "Batch items are too deeply nested to serialize"),
+        dataType: "application/json",
+      };
 
       if (!packet.data) {
         return packet;

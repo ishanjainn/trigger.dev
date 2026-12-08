@@ -1,5 +1,10 @@
 import { getMeter } from "@internal/tracing";
-import type { ExecutionResult, TaskRunExecutionStatus } from "@trigger.dev/core/v3";
+import type {
+  ExecutionResult,
+  TaskRunExecution,
+  TaskRunExecutionStatus,
+} from "@trigger.dev/core/v3";
+import type { RuntimeEnvironmentType } from "@trigger.dev/database";
 import {
   RUN_TOKEN_INSTALL_FAILURE_REASONS,
   RUN_TOKEN_REFRESH_BEFORE_EXPIRY_SECONDS,
@@ -13,7 +18,8 @@ import { logger } from "~/services/logger.server";
 import { mintRunToken, runTokenInjectionEnabled } from "~/services/oidc/runToken.server";
 import { rootKeyInjectionDisabled } from "./rootKeyInjectionPolicy.server";
 import { singleton } from "~/utils/singleton";
-import { pinnedRunPolicy, runTokenScopes } from "./runExecutionPolicy.server";
+import { isPlainFlagObject } from "~/v3/featureFlags";
+import { pinnedRunPolicy, runTokenScopes, type PinnedRunPolicy } from "./runExecutionPolicy.server";
 
 // Statuses in which the heartbeating runner still owns a live attempt, including the restore
 // window before it continues.
@@ -118,6 +124,44 @@ export async function refreshRunTokenOnHeartbeat(
   return outcome.result === "success" ? outcome.token : undefined;
 }
 
+/** Mints the token for a starting attempt. Undefined when signing fails; `required` only changes the log. */
+export async function mintAttemptRunToken(
+  environment: {
+    id: string;
+    type: RuntimeEnvironmentType;
+    organizationId: string;
+    projectId: string;
+  },
+  execution: TaskRunExecution,
+  pinned: PinnedRunPolicy | undefined,
+  required: boolean
+): Promise<string | undefined> {
+  try {
+    return await mintRunToken({
+      organizationId: environment.organizationId,
+      projectId: environment.projectId,
+      environmentId: environment.id,
+      environmentType: environment.type,
+      runFriendlyId: execution.run.id,
+      attemptNumber: execution.attempt.number,
+      taskIdentifier: execution.task.id,
+      deploymentFriendlyId: execution.deployment?.id,
+      scopes: runTokenScopes(pinned, execution.run.id),
+    });
+  } catch (error) {
+    logger.warn(
+      required
+        ? "Required run token mint failed"
+        : "Failed to mint run token, continuing without it",
+      {
+        runId: execution.run.id,
+        error: error instanceof Error ? error.message : String(error),
+      }
+    );
+    return undefined;
+  }
+}
+
 export async function issueContinueRunToken(
   request: Omit<RunTokenRefreshRequest, "report">
 ): Promise<string | undefined> {
@@ -166,14 +210,15 @@ async function issue(
     return { result: "skipped", reason: "identity_mismatch" };
   }
 
-  const { environment, taskIdentifier, deploymentFriendlyId, pinned } = identity;
+  const { environment, taskIdentifier, deploymentFriendlyId, pinned, requiresRunToken } = identity;
   // A policy run's token is only refreshed for the sandbox runner created for that run.
   if (pinned && sandboxRunId !== run.friendlyId) {
     return { result: "skipped", reason: "identity_mismatch" };
   }
-  // A policy run has no root key, so its token is refreshed whatever the injection flag says.
+  // An attempt started without a root key must keep renewing even if the setting changes.
   if (
     !pinned &&
+    !requiresRunToken &&
     !rootKeyInjectionDisabled(environment) &&
     !runTokenInjectionEnabled(environment.organization.featureFlags)
   ) {
@@ -220,6 +265,7 @@ async function loadIdentity(
         type: true,
         organizationId: true,
         projectId: true,
+        project: { select: { rootKeyInjectionDisabledAt: true } },
         rootKeyInjectionDisabledAt: true,
         parentEnvironment: { select: { rootKeyInjectionDisabledAt: true } },
         organization: { select: { featureFlags: true } },
@@ -239,5 +285,7 @@ async function loadIdentity(
     taskIdentifier: run.taskIdentifier,
     deploymentFriendlyId: lockedTask?.worker.deployment?.friendlyId,
     pinned: pinnedRunPolicy(run.annotations),
+    requiresRunToken:
+      isPlainFlagObject(run.annotations) && run.annotations.requiresRunToken === true,
   };
 }

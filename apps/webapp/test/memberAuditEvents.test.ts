@@ -241,6 +241,7 @@ import {
   enableAuditRecording,
   inAuditedRequest,
   installAuditLogPlugin,
+  setOrganizationAuditRecording,
   uninstallAuditLogPlugin,
 } from "./helpers/auditLogPlugin";
 
@@ -888,6 +889,40 @@ describe("reads made only for audit events", () => {
     })
   );
 
+  // Catches: a member change describing its event (reading role names) for an org that doesn't
+  // record while recording is on for others. The second half is the control.
+  postgresTest("are skipped for an org that doesn't record", async ({ prisma }) =>
+    inAuditedRequest(async () => {
+      prismaHolder.client = prisma;
+      useRoleStandIn();
+      const { setOrgMemberRole } = await import("~/models/orgMember.server");
+      const { organization, member } = await seedOrg(prisma);
+      const recorded = await startRecording();
+      await setOrganizationAuditRecording(prisma, organization.id, false);
+
+      const roleChange = await setOrgMemberRole({
+        userId: member.id,
+        organizationId: organization.id,
+        roleId: rbacHolder.roles.admin.id,
+      });
+      await flushAuditEvents();
+
+      expect(roleChange).toMatchObject({ ok: true, changed: true });
+      expect(rbacHolder.reads).toEqual({ getUserRole: 0, allRoles: 0 });
+      expect(recorded).toEqual([]);
+
+      await setOrganizationAuditRecording(prisma, organization.id, true);
+      await setOrgMemberRole({
+        userId: member.id,
+        organizationId: organization.id,
+        roleId: rbacHolder.roles.developer.id,
+      });
+      await flushAuditEvents();
+      expect(rbacHolder.reads).toEqual({ getUserRole: 0, allRoles: 1 });
+      expect(recorded).toHaveLength(1);
+    })
+  );
+
   // Catches: a role change waiting for the role names that describe it before returning.
   postgresTest("don't hold up the role change", async ({ prisma }) =>
     inAuditedRequest(async () => {
@@ -955,6 +990,71 @@ describe("member removal audit events", () => {
         },
       ]);
     })
+  );
+});
+
+describe("member removal key events", () => {
+  // Catches: a removal recording one event per archived branch, which a member can create without
+  // limit, overflowing the shared audit queue; or the count of those branches' keys not being
+  // recorded at all.
+  postgresTest(
+    "records key events for active branches and counts archived ones on member.removed",
+    async ({ prisma }) =>
+      inAuditedRequest(async () => {
+        prismaHolder.client = prisma;
+        const { removeTeamMember } = await import("~/models/removeTeamMember.server");
+        const { organization, admin, member, regularMember } = await seedOrg(prisma);
+        const project = await prisma.project.create({
+          data: {
+            name: "Project",
+            slug: `project-${suffix()}`,
+            externalRef: `proj_${suffix()}`,
+            organizationId: organization.id,
+          },
+        });
+        const activeCount = 2;
+        const archivedCount = 1_500;
+        const archivedAt = new Date();
+        await prisma.runtimeEnvironment.createMany({
+          data: Array.from({ length: activeCount + archivedCount }, (_, index) => ({
+            slug: `branch-${index}-${suffix()}`,
+            shortcode: `sc-${index}-${suffix()}`,
+            apiKey: `tr_dev_${index}_${suffix()}`,
+            pkApiKey: `pk_dev_${index}_${suffix()}`,
+            type: "DEVELOPMENT" as const,
+            projectId: project.id,
+            organizationId: organization.id,
+            orgMemberId: regularMember.id,
+            archivedAt: index < activeCount ? null : archivedAt,
+          })),
+        });
+        const active = await prisma.runtimeEnvironment.findMany({
+          where: { orgMemberId: regularMember.id, archivedAt: null },
+          select: { id: true },
+        });
+
+        const recorded = await startRecording();
+        await removeTeamMember(
+          { userId: admin.id, slug: organization.slug, memberId: regularMember.id },
+          prisma
+        );
+
+        const events = await recordedEvents(recorded);
+        const rotated = events.filter((event) => event.action === "api_key.rotated");
+        expect(rotated.map((event) => event.environmentId).sort()).toEqual(
+          active.map((env) => env.id).sort()
+        );
+        expect(events.filter((event) => event.action === "member.removed")).toEqual([
+          {
+            category: "members",
+            action: "member.removed",
+            organizationId: organization.id,
+            target: { type: "member", id: regularMember.id, name: member.email },
+            changes: { archivedBranchKeysRotated: archivedCount },
+          },
+        ]);
+        expect(events).toHaveLength(activeCount + 1);
+      })
   );
 });
 

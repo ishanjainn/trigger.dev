@@ -14,7 +14,7 @@ const ParamsSchema = z.object({
 export async function action({ request, params }: ActionFunctionArgs) {
   // Ensure this is a POST request
   if (request.method.toUpperCase() !== "POST") {
-    return { status: 405, body: "Method Not Allowed" };
+    return json({ error: "Method Not Allowed" }, { status: 405 });
   }
 
   const parsedParams = ParamsSchema.safeParse(params);
@@ -41,7 +41,8 @@ export async function action({ request, params }: ActionFunctionArgs) {
 
     const { deploymentId } = parsedParams.data;
 
-    const rawBody = await request.json();
+    // A body that isn't JSON fails the schema check (4xx) instead of throwing (500).
+    const rawBody = await request.json().catch(() => undefined);
     const body = FinalizeDeploymentRequestBody.safeParse(rawBody);
 
     if (!body.success) {

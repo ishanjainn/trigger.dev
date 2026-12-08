@@ -12,7 +12,9 @@ import { type PrismaReplicaClient, $replica } from "~/db.server";
 import { type Project } from "~/models/project.server";
 import { type User } from "~/models/user.server";
 import { rbac } from "~/services/rbac.server";
+import { isChecksummedApiKey } from "@trigger.dev/core/v3/apiKeys";
 import { obfuscateApiKey } from "~/utils/apiKeys";
+import { rootKeyInjectionSettingsEnabled } from "~/v3/services/worker/rootKeyInjectionPolicy.server";
 
 type ApiKeyPolicyPresenter = Pick<
   HostRbacController,
@@ -58,8 +60,9 @@ export class ApiKeysPresenter {
           orderBy: { slug: "asc" },
           select: { slug: true },
         },
-        project: { select: { id: true } },
+        project: { select: { id: true, rootKeyInjectionDisabledAt: true } },
         organizationId: true,
+        organization: { select: { featureFlags: true } },
       },
       where: {
         project: { slug: projectSlug, organization: { slug: organizationSlug } },
@@ -75,13 +78,20 @@ export class ApiKeysPresenter {
 
     const keyEnvironmentId = environment.parentEnvironmentId ?? environment.id;
 
-    const [keyEnvironment, vercelIntegration] = await Promise.all([
+    const [keyEnvironment, vercelIntegration, showRootKeyInjectionSettings] = await Promise.all([
       this.#prismaClient.runtimeEnvironment.findFirstOrThrow({
         where: { id: keyEnvironmentId },
         select: {
           id: true,
           apiKey: true,
           type: true,
+          rootKeyInjectionDisabledAt: true,
+          // Quarantined previous root keys: they still trigger tasks until `expiresAt`.
+          revokedApiKeys: {
+            where: { quarantinedAt: { not: null }, expiresAt: { gt: new Date() } },
+            orderBy: { expiresAt: "desc" },
+            select: { id: true, apiKey: true, expiresAt: true, createdAt: true, lastUsedAt: true },
+          },
           apiKeys: {
             where: {
               revokedAt: showRevoked ? undefined : null,
@@ -100,6 +110,7 @@ export class ApiKeysPresenter {
               allowedIpRanges: true,
               revokedAt: true,
               expiresAt: true,
+              quarantineExpiresAt: true,
               createdAt: true,
               createdBy: {
                 select: {
@@ -121,6 +132,7 @@ export class ApiKeysPresenter {
         },
         select: { id: true },
       }),
+      rootKeyInjectionSettingsEnabled(environment.organization.featureFlags, this.#prismaClient),
     ]);
 
     const [accessOptions, policyDescriptions, revokedUserKey] = await Promise.all([
@@ -147,20 +159,46 @@ export class ApiKeysPresenter {
     const presets = accessOptions?.presets ?? null;
     const capabilityCatalogue = accessOptions?.catalogue ?? null;
     const presetsById = new Map(presets?.map((preset) => [preset.id, preset]));
-    const { taskIdentifiers, organizationId: _organizationId, ...environmentData } = environment;
+    const {
+      taskIdentifiers,
+      organization: _organization,
+      organizationId: _organizationId,
+      ...environmentData
+    } = environment;
     const rootApiKey = {
       id: keyEnvironment.id,
       name: "Root API key",
       obfuscated: obfuscateApiKey(keyEnvironment.type, keyEnvironment.apiKey.slice(-4)),
+      // "Legacy" marks the older key format, not root keys as such.
+      isLegacyFormat: !isChecksummedApiKey(keyEnvironment.apiKey),
     };
+
+    const quarantinedRootApiKeys = keyEnvironment.revokedApiKeys.map((revoked) => ({
+      id: revoked.id,
+      obfuscated: obfuscateApiKey(keyEnvironment.type, revoked.apiKey.slice(-4)),
+      quarantineExpiresAt: revoked.expiresAt,
+      replacedAt: revoked.createdAt,
+      lastUsedAt: revoked.lastUsedAt,
+    }));
 
     return {
       environment: {
         ...environmentData,
+        project: { id: environment.project.id },
         keyEnvironmentId,
       },
+      rootKeyInjection: showRootKeyInjectionSettings
+        ? {
+            disabled:
+              environment.project.rootKeyInjectionDisabledAt !== null ||
+              keyEnvironment.rootKeyInjectionDisabledAt !== null,
+            projectWide: environment.project.rootKeyInjectionDisabledAt !== null,
+            inherited: environment.parentEnvironmentId !== null,
+          }
+        : null,
       availableTasks: taskIdentifiers.map((task) => task.slug),
       rootApiKey,
+      quarantinedRootApiKeys,
       hasCreatedApiKey: keyEnvironment.apiKeys.length > 0 || revokedUserKey !== null,
       apiKeys: keyEnvironment.apiKeys.map((apiKey, index) => {
         const { presetId, scopes, ...apiKeyData } = apiKey;

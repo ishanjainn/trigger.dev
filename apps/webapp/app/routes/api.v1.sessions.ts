@@ -7,7 +7,12 @@ import {
   type SessionItem,
   type SessionStatus,
 } from "@trigger.dev/core/v3";
-import type { Prisma, Session } from "@trigger.dev/database";
+import {
+  type Prisma,
+  type Session,
+  hasReservedPrismaJsonKey,
+  reservedPrismaJsonKeyMessage,
+} from "@trigger.dev/database";
 import { $replica, prisma, type PrismaClient } from "~/db.server";
 import { clickhouseFactory } from "~/services/clickhouse/clickhouseFactoryInstance.server";
 import { logger } from "~/services/logger.server";
@@ -33,9 +38,17 @@ import {
   createActionApiRoute,
   createLoaderApiRoute,
   everyResource,
+  requestSourceApiKeyClaim,
 } from "~/services/routeBuilders/apiBuilder.server";
 import { sessionCreateAuthorizationOutcome } from "~/services/sessionAuthorizationTelemetry.server";
 import { ServiceValidationError } from "~/v3/services/common.server";
+import {
+  UNSTORABLE_TEXT_MESSAGE,
+  hasUnstorableText,
+  isDecimalTagError,
+  isJsonTooDeeplyNestedError,
+  isUnstorableTextError,
+} from "~/utils/prismaErrors";
 import { runStore } from "~/v3/runStore.server";
 
 function asArray<T>(value: T | T[] | undefined): T[] | undefined {
@@ -162,7 +175,7 @@ const { action } = createActionApiRoute(
     },
     corsStrategy: "all",
   },
-  async ({ authentication, body, ability }) => {
+  async ({ authentication, body, ability, subject, request }) => {
     try {
       if (body.externalId && !isSafeSessionExternalId(body.externalId)) {
         return json({ error: SESSION_EXTERNAL_ID_FOLD_ERROR }, { status: 422 });
@@ -170,6 +183,12 @@ const { action } = createActionApiRoute(
       const reserved = reservedMetadataError(body.metadata);
       if (reserved) {
         return json({ error: reserved }, { status: 422 });
+      }
+      if (hasReservedPrismaJsonKey(body.metadata)) {
+        return json({ error: reservedPrismaJsonKeyMessage("metadata") }, { status: 400 });
+      }
+      if (hasReservedPrismaJsonKey(body.triggerConfig)) {
+        return json({ error: reservedPrismaJsonKeyMessage("triggerConfig") }, { status: 400 });
       }
 
       const sessionIds = body.externalId ? [body.externalId] : [];
@@ -282,7 +301,8 @@ const { action } = createActionApiRoute(
       // canonical addressing key used server-side.
       const addressingKey = session.externalId ?? session.friendlyId;
       const publicAccessToken = await mintSessionToken(authentication.environment, addressingKey, {
-        actor: authentication.actor,
+        source: authentication,
+        sourceApiKey: requestSourceApiKeyClaim(subject, request),
       });
 
       const sessionItem: SessionItem = {
@@ -305,6 +325,29 @@ const { action } = createActionApiRoute(
     } catch (error) {
       if (error instanceof ServiceValidationError) {
         return json({ error: error.message }, { status: 422 });
+      }
+      // Prisma refused the caller's JSON before writing anything.
+      if (isJsonTooDeeplyNestedError(error)) {
+        return json(
+          { error: "triggerConfig.basePayload or metadata is too deeply nested" },
+          { status: 400 }
+        );
+      }
+      if (isDecimalTagError(error, body.triggerConfig.basePayload, body.metadata)) {
+        return json(
+          { error: "triggerConfig.basePayload or metadata is not valid JSON for storage" },
+          { status: 400 }
+        );
+      }
+      if (isUnstorableTextError(error)) {
+        return json(
+          {
+            error: hasUnstorableText(body.triggerConfig.basePayload, body.metadata)
+              ? "triggerConfig.basePayload or metadata is not valid JSON for storage"
+              : UNSTORABLE_TEXT_MESSAGE,
+          },
+          { status: 400 }
+        );
       }
       logger.error("Failed to create session", {
         error,

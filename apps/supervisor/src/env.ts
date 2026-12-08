@@ -114,6 +114,9 @@ export const Env = z
       .transform((s) => z.enum(["http", "https"]).parse(s.toLowerCase()))
       .default("http"),
     TRIGGER_WORKLOAD_API_DOMAIN: z.string().optional(), // If unset, will use orchestrator-specific default
+    // The run operator's runner identity endpoint. Unset, the runner id header is used.
+    RUNNER_IDENTITY_OPERATOR_URL: z.string().url().optional(),
+    RUNNER_IDENTITY_TOKEN_PATH: z.string().default("/var/run/secrets/runner-identity/token"),
     TRIGGER_WORKLOAD_API_HOST_INTERNAL: z.string().default("0.0.0.0"),
     TRIGGER_WORKLOAD_API_PORT_INTERNAL: z.coerce.number().default(8020), // This is the port the workload API listens on
     TRIGGER_WORKLOAD_API_PORT_EXTERNAL: z.coerce.number().default(8020), // This is the exposed port passed to the run controller
@@ -457,6 +460,13 @@ export const Env = z
     // Report a run whose runner the runtime killed, so it fails as out of memory only
     // when the runtime says so. Without it the run waits out the heartbeat timeout.
     RUNNER_KILL_REPORTS_ENABLED: BoolEnv.default(true),
+    // Where the workload server records the run each warm-started or restored runner executes, and
+    // the kill reporter reads it, so that runner's kill fails its current run. Unset: neither.
+    RUNNER_RUNS_REDIS_HOST: z.string().optional(),
+    RUNNER_RUNS_REDIS_PORT: z.coerce.number().int().optional(),
+    RUNNER_RUNS_REDIS_USERNAME: z.string().optional(),
+    RUNNER_RUNS_REDIS_PASSWORD: z.string().optional(),
+    RUNNER_RUNS_REDIS_TLS_DISABLED: BoolEnv.default(false),
     // Release a run whose container, pod or Runner could not be created, so it is requeued at once
     // instead of waiting out the pending execution timeout.
     RELEASE_UNSTARTED_RUNS_ENABLED: BoolEnv.default(false),

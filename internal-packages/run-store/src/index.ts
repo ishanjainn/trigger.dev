@@ -23,3 +23,11 @@ export * from "./outflowArchive.js";
 export * from "./outflowStream.js";
 export * from "./outflowPass.js";
 export * from "./outflowWorker.js";
+export * from "./activeRunStore/activeRunStore.js";
+export {
+  ActiveRunStoreUnsupportedError,
+  ActiveRunRecordValueError,
+} from "./activeRunStore/errors.js";
+export { ActiveRunNotHeldError } from "./activeRunStore/notHeldAnswer.js";
+export { ActiveRunRepairSweeper } from "./activeRunStore/entryRepair.js";
+export * from "./memoryDbUnsupportedGroups.js";

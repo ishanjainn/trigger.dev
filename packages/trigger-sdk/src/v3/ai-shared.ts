@@ -23,12 +23,26 @@ import {
   TURN_START_IN_SEQ_HEADER,
 } from "@trigger.dev/core/v3";
 import type { InferUITools, ToolSet, UIDataTypes, UIMessage } from "ai";
+import { triggerConcurrencyBody } from "./concurrency-shared.js";
+import type { SessionTriggerConfigInput } from "./sessions.js";
 
 /**
  * Message-part `type` value for the pending-message data part the agent
  * injects when a follow-up message arrives mid-turn.
  */
 export const PENDING_MESSAGE_INJECTED_TYPE = "data-pending-message-injected" as const;
+
+/**
+ * The message ids a `data-pending-message-injected` chunk or part names, as its own array;
+ * undefined for anything else. The client's reader of the marker's ids: it runs on every data
+ * chunk, so for a chunk that is not the marker it is a type compare and allocates nothing.
+ */
+export function injectedMessageIds(chunk: unknown): string[] | undefined {
+  const part = chunk as { type?: unknown; data?: { messageIds?: unknown } } | null;
+  if (part?.type !== PENDING_MESSAGE_INJECTED_TYPE) return undefined;
+  const ids = part.data?.messageIds;
+  return Array.isArray(ids) ? ids : [];
+}
 
 /**
  * Message-part `type` value marking where `chat.inject` messages drained
@@ -449,6 +463,55 @@ export function chatRunTags(chatId: string, userTags: string[] = []): string[] {
 }
 
 /**
+ * The `triggerConfig` of the session create a server-side chat client sends: the one
+ * home of what `AgentChat` and the server session client put in it. The webapp replaces
+ * a session's whole stored config with each create's, so every field the caller set has
+ * to ride on every create. `externalDeploymentId` is passed through as given (`null` opts
+ * out) for `sessions.start` / `withResolvedExternalDeploymentId` to resolve.
+ */
+export function chatSessionTriggerConfig(options: {
+  chatId: string;
+  clientData: Record<string, unknown> | undefined;
+  /** What the caller configured for the chat's runs. */
+  defaults: SessionTriggerConfigInput | undefined;
+  /** Overrides `defaults.idleTimeoutInSeconds`. */
+  idleTimeoutInSeconds?: number;
+}): SessionTriggerConfigInput {
+  const { chatId, clientData, defaults } = options;
+  const idleTimeoutInSeconds = options.idleTimeoutInSeconds ?? defaults?.idleTimeoutInSeconds;
+
+  return {
+    basePayload: {
+      // `trigger: "preload"` mirrors the browser-mediated
+      // `chat.createStartSessionAction` shape so the agent runtime fires
+      // `onPreload` (not `onChatStart` with `preloaded: true`). Without
+      // this, a server client's first run skips both preload and start hooks,
+      // which is where customer apps typically upsert their Chat row.
+      // Slim wire — preload carries no message body.
+      trigger: "preload",
+      ...(defaults?.basePayload ?? {}),
+      chatId,
+      ...(clientData ? { metadata: clientData } : {}),
+    },
+    ...(defaults?.machine ? { machine: defaults.machine } : {}),
+    ...(defaults?.queue ? { queue: defaults.queue } : {}),
+    ...(defaults?.concurrency !== undefined ? triggerConcurrencyBody(defaults.concurrency) : {}),
+    ...(defaults?.concurrencyKey !== undefined ? { concurrencyKey: defaults.concurrencyKey } : {}),
+    tags: chatRunTags(chatId, defaults?.tags),
+    ...(defaults?.maxAttempts !== undefined ? { maxAttempts: defaults.maxAttempts } : {}),
+    ...(defaults?.maxDuration !== undefined ? { maxDuration: defaults.maxDuration } : {}),
+    ...(defaults?.region ? { region: defaults.region } : {}),
+    ...(defaults?.lockToVersion ? { lockToVersion: defaults.lockToVersion } : {}),
+    ...(defaults?.ttl !== undefined ? { ttl: defaults.ttl } : {}),
+    // Not truthiness: `null` opts out and must reach the resolver in `sessions.start`.
+    ...(defaults?.externalDeploymentId !== undefined
+      ? { externalDeploymentId: defaults.externalDeploymentId }
+      : {}),
+    ...(idleTimeoutInSeconds !== undefined ? { idleTimeoutInSeconds } : {}),
+  };
+}
+
+/**
  * A session body that ends without a turn-complete is only terminal when the
  * server says the session settled — otherwise the turn is still running and
  * the connection was lost (long-poll window closed, proxy restarted). Both
@@ -507,6 +570,21 @@ export function turnStartInSeq(
 }
 
 /**
+ * The `.in` seqs a `turn-join` record names: the messages folded into the running
+ * turn. Empty when it names none; an unreadable seq is left out.
+ */
+export function turnJoinSeqs(
+  headers: ReadonlyArray<readonly [string, string]> | undefined
+): number[] {
+  const raw = headerValue(headers, TURN_START_IN_SEQ_HEADER);
+  if (raw === undefined) return [];
+  return raw
+    .split(",")
+    .map((part) => Number.parseInt(part, 10))
+    .filter((seq) => !Number.isNaN(seq));
+}
+
+/**
  * Whether a `turn-join` record names `.in` seq `seq` among the messages folded
  * into the running turn.
  */
@@ -514,9 +592,7 @@ export function turnJoinCovers(
   headers: ReadonlyArray<readonly [string, string]> | undefined,
   seq: number
 ): boolean {
-  const raw = headerValue(headers, TURN_START_IN_SEQ_HEADER);
-  if (raw === undefined) return false;
-  return raw.split(",").some((part) => Number.parseInt(part, 10) === seq);
+  return turnJoinSeqs(headers).includes(seq);
 }
 
 /**

@@ -56,6 +56,8 @@ function createRunEngine() {
     logLevel: env.RUN_ENGINE_WORKER_LOG_LEVEL,
     treatProductionExecutionStallsAsOOM:
       env.RUN_ENGINE_TREAT_PRODUCTION_EXECUTION_STALLS_AS_OOM === "1",
+    microVmExecutionStallsAsOOMDisabled:
+      env.RUN_ENGINE_MICROVM_EXECUTION_STALLS_AS_OOM_DISABLED === "1",
     readReplicaSnapshotsSinceEnabled: env.RUN_ENGINE_READ_REPLICA_SNAPSHOTS_SINCE_ENABLED === "1",
     readReplicaSnapshotsSinceRetryDelay: {
       minMs: env.RUN_ENGINE_SNAPSHOTS_SINCE_REPLICA_RETRY_MIN_MS,
@@ -140,8 +142,14 @@ function createRunEngine() {
       shardCount: env.RUN_ENGINE_RUN_QUEUE_SHARD_COUNT,
       queueMetrics: env.QUEUE_METRICS_EMIT_ENABLED === "1" ? getQueueMetricsEmitter() : undefined,
       processWorkerQueueDebounceMs: env.RUN_ENGINE_PROCESS_WORKER_QUEUE_DEBOUNCE_MS,
+      scriptMetricsEnabled: env.RUN_ENGINE_RUN_QUEUE_SCRIPT_METRICS_ENABLED === "1",
       dequeueBlockingTimeoutSeconds: env.RUN_ENGINE_DEQUEUE_BLOCKING_TIMEOUT_SECONDS,
-      masterQueueConsumersIntervalMs: env.RUN_ENGINE_MASTER_QUEUE_CONSUMERS_INTERVAL_MS,
+      // Read before every sweep, from the in-memory flag snapshot, so the global flag changes the
+      // interval without a restart and adds no query. Unset returns undefined: the env interval is
+      // then used as given, not clamped to the flag's bounds.
+      masterQueueConsumersIntervalMs: () =>
+        globalFlagsRegistry.current()?.[FEATURE_FLAG.masterQueueConsumersIntervalMs],
+      masterQueueConsumersIntervalFallbackMs: env.RUN_ENGINE_MASTER_QUEUE_CONSUMERS_INTERVAL_MS,
       masterQueueConsumersDisabled: env.RUN_ENGINE_WORKER_ENABLED === "0",
       masterQueueCooloffPeriodMs: env.RUN_ENGINE_MASTER_QUEUE_COOLOFF_PERIOD_MS,
       masterQueueCooloffCountThreshold: env.RUN_ENGINE_MASTER_QUEUE_COOLOFF_COUNT_THRESHOLD,
@@ -152,6 +160,17 @@ function createRunEngine() {
         scanJitterInMs: env.RUN_ENGINE_CONCURRENCY_SWEEPER_SCAN_JITTER_IN_MS,
         processMarkedJitterInMs: env.RUN_ENGINE_CONCURRENCY_SWEEPER_PROCESS_MARKED_JITTER_IN_MS,
         scanCount: env.RUN_ENGINE_CONCURRENCY_SWEEPER_SCAN_COUNT,
+        // Global flag first so it can be switched without a deploy; read from the in-memory flag
+        // snapshot on each sweep, so it adds no query. Off until the first snapshot loads, so a
+        // stored global false holds through a restart even when the env fallback is on.
+        strandedRunReclaimEnabled: () => {
+          const flags = globalFlagsRegistry.current();
+          if (!flags) return false;
+          return (
+            flags[FEATURE_FLAG.strandedRunReclaimEnabled] ??
+            env.RUN_ENGINE_STRANDED_RUN_RECLAIM_ENABLED === "1"
+          );
+        },
       },
       ttlSystem: {
         disabled: env.RUN_ENGINE_TTL_SYSTEM_DISABLED,

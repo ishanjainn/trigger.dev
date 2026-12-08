@@ -5,16 +5,21 @@ import {
   type ValidationResult,
 } from "@trigger.dev/core/v3/jwt";
 import {
+  isSourceApiKeyActive,
+  isSourceOrganizationAccessTokenActive,
   resolveJwtSigningKey,
   resolvePublicTokenSubject,
+  sourceApiKeyClaim,
   sourcePersonalAccessTokenCheck,
   sourcePersonalAccessTokenClaim,
 } from "@trigger.dev/rbac";
-import { $replica } from "~/db.server";
+import { $replica, prisma } from "~/db.server";
 import { hashApiKey } from "~/utils/apiKeys";
 import { findEnvironmentById } from "~/models/runtimeEnvironment.server";
 import {
   publicTokenSubjects,
+  sourceApiKeys,
+  sourceOrganizationAccessTokens,
   sourcePersonalAccessTokens,
 } from "~/services/publicTokenSubject.server";
 import type { AuthenticatedEnvironment } from "../apiAuth.server";
@@ -108,9 +113,27 @@ export async function validatePublicJwtKey(token: string): Promise<ValidatePubli
   // A JWT from the PAT/UAT exchange also names its source PAT, and dies with it.
   const sourcePat = sourcePersonalAccessTokenClaim(result.payload, sourcePersonalAccessTokens);
   if (
-    sourcePat &&
-    !(sourcePat.id && (await sourcePersonalAccessTokenCheck.isActive($replica, sourcePat.id)))
+    (sourcePat &&
+      !(sourcePat.id && (await sourcePersonalAccessTokenCheck.isActive($replica, sourcePat.id)))) ||
+    // One from an organization access token exchange names that token, and dies with it.
+    !(await isSourceOrganizationAccessTokenActive(
+      result.payload,
+      sourceOrganizationAccessTokens,
+      $replica,
+      undefined,
+      prisma
+    ))
   ) {
+    return {
+      ok: false,
+      error:
+        "Public Access Token is invalid. See https://trigger.dev/docs/frontend/overview#authentication for more information.",
+    };
+  }
+
+  // A token minted for a scoped key names it, and dies when the key is revoked or quarantined.
+  const sourceKey = sourceApiKeyClaim(result.payload, sourceApiKeys);
+  if (sourceKey && !(sourceKey.id && (await isSourceApiKeyActive($replica, sourceKey.id)))) {
     return {
       ok: false,
       error:
@@ -135,6 +158,8 @@ async function validateAgainstRevokedApiKeys(
     where: {
       runtimeEnvironmentId: signingEnvironmentId,
       expiresAt: { gt: new Date() },
+      // A quarantined key is known to be leaked, so tokens it signs prove nothing.
+      quarantinedAt: null,
     },
     select: { apiKey: true },
   });

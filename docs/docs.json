@@ -158,7 +158,7 @@
               "building-with-ai",
               {
                 "group": "MCP Server",
-                "pages": ["mcp-introduction", "mcp-tools"]
+                "pages": ["mcp-introduction", "mcp-tools", "mcp-remote", "mcp-remote-tools"]
               },
               "skills",
               "mcp-agent-rules"
@@ -425,6 +425,8 @@
               "self-hosting/overview",
               "self-hosting/docker",
               "self-hosting/kubernetes",
+              "self-hosting/webapp-image",
+              "self-hosting/migrations",
               "self-hosting/buffered-tasks",
               "self-hosting/security",
               {

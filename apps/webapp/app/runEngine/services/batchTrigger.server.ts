@@ -34,6 +34,9 @@ import { ServiceValidationError, WithRunEngine } from "../../v3/services/baseSer
 import { TriggerTaskService } from "../../v3/services/triggerTask.server";
 import { startActiveSpan } from "../../v3/tracer.server";
 import { resolveBatchParentRun } from "./resolveBatchParentRun.server";
+import { refuseMemoryDbBatch } from "~/v3/runOpsMigration/memoryDbRejection.server";
+import { stringifyPayload } from "../concerns/payloads.server";
+import { checkBatchContextDepth } from "../concerns/triggerContextDepth.server";
 import { TriggerFailedTaskService } from "./triggerFailedTask.server";
 
 const PROCESSING_BATCH_SIZE = 50;
@@ -96,6 +99,11 @@ export class RunEngineBatchTriggerService extends WithRunEngine {
         "call()",
         environment,
         async (span) => {
+          checkBatchContextDepth(body.items, {
+            environmentId: environment.id,
+            organizationId: environment.organizationId,
+          });
+
           const parentRunInternalId = await resolveBatchParentRun({
             runStore: this._engine.runStore,
             environmentId: environment.id,
@@ -124,6 +132,8 @@ export class RunEngineBatchTriggerService extends WithRunEngine {
           }
 
           span.setAttribute("batchId", friendlyId);
+
+          refuseMemoryDbBatch(friendlyId);
 
           const payloadPacket = await this.#handlePayloadPacket(
             body.items,
@@ -834,7 +844,11 @@ export class RunEngineBatchTriggerService extends WithRunEngine {
     environment: AuthenticatedEnvironment
   ) {
     return await startActiveSpan("handlePayloadPacket()", async (span) => {
-      const packet = { data: JSON.stringify(payload), dataType: "application/json" };
+      // The whole items array (payloads and options), so name the items rather than the payload.
+      const packet = {
+        data: stringifyPayload(payload, "Batch items are too deeply nested to serialize"),
+        dataType: "application/json",
+      };
 
       if (!packet.data) {
         return packet;

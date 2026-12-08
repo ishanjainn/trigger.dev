@@ -7,11 +7,14 @@ type AuditLogActionsByCategory = {
     | "api_key.rotated"
     | "api_key.revoked"
     | "api_key.root_visibility_disabled"
+    | "api_key.root_injection_changed"
     | "api_key.ip_ranges_updated"
     | "api_key.grace_extended"
+    | "api_key.quarantined"
     | "api_key.access_changed"
     | "pat.created"
-    | "pat.revoked";
+    | "pat.revoked"
+    | "oat.revoked";
   envvars:
     | "envvar.created"
     | "envvar.updated"

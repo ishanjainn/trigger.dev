@@ -25,6 +25,7 @@ import {
   type TaskRunExecutionResult,
   type TaskRunInternalError,
   formatDurationMilliseconds,
+  WorkerStampAnnotations,
 } from "@trigger.dev/core/v3";
 import type { TaskRunError } from "@trigger.dev/core/v3/schemas";
 import { formatWorkerQueue, WORKER_QUEUE_VERSION } from "@trigger.dev/core/v3/workers";
@@ -47,6 +48,8 @@ import {
   type Waitpoint,
   Prisma,
   boundedIn,
+  hasReservedPrismaJsonKey,
+  reservedPrismaJsonKeyMessage,
 } from "@trigger.dev/database";
 import { Worker } from "@trigger.dev/redis-worker";
 import { assertNever } from "assert-never";
@@ -60,7 +63,7 @@ import type {
   BatchCompletionCallback,
 } from "../batch-queue/types.js";
 import { FairQueueSelectionStrategy } from "../run-queue/fairQueueSelectionStrategy.js";
-import { RunQueue } from "../run-queue/index.js";
+import { type ConcurrencySweep, RunQueue } from "../run-queue/index.js";
 import { RunQueueFullKeyProducer } from "../run-queue/keyProducer.js";
 import type { WorkerQueueSelection } from "../run-queue/types.js";
 import type { AuthenticatedEnvironment, MinimalAuthenticatedEnvironment } from "../shared/index.js";
@@ -82,7 +85,7 @@ import {
   RETURNED_WHILE_RESUMING_ERROR,
   StaleCompletionNotes,
 } from "./staleCompletions.js";
-import { getFinalRunStatuses } from "./statuses.js";
+import { getFinalRunStatuses, isFinalRunStatus } from "./statuses.js";
 import { legacyToV2WorkerQueues } from "./workerQueueRouting.js";
 import { BatchSystem } from "./systems/batchSystem.js";
 import { CheckpointSystem } from "./systems/checkpointSystem.js";
@@ -98,6 +101,7 @@ import {
   getLatestExecutionSnapshot,
   getLatestExecutionSnapshotOrFinishedRun,
   isExpiredSnapshotOfFinishedRun,
+  isLatestSnapshotNotFound,
 } from "./systems/executionSnapshotSystem.js";
 import {
   PARKED_ON_EXTERNAL_DEPLOYMENT_STATUS_REASON,
@@ -112,6 +116,7 @@ import {
   type SnapshotRoute,
   MEMORYDB_SHARD_KEY,
   PENDING_UNIT_IN_PROGRESS_REASON,
+  hasRedisPrimaryBirth,
   isPendingUnitInProgress,
   PostgresRunStore,
   SnapshotReadUnavailableError,
@@ -162,6 +167,13 @@ export class RunEngine {
   private meter: Meter;
   private snapshotsSinceReplicaMissCounter: Counter;
   private pendingExecutingStallsCounter: Counter;
+  private strandedCheckDeferredCounter: Counter;
+  private strandedRunsReclaimedCounter: Counter;
+  /** The stranded-check budget of the latest concurrency sweep. */
+  #strandedCheckSweep: { sequence: number; budget: Promise<StrandedCheckBudget> } = {
+    sequence: 0,
+    budget: Promise.resolve(newStrandedCheckBudget(0, new Map())),
+  };
   private snapshotsSinceReplicaRetryDelay: { minMs: number; maxMs: number };
   private heartbeatTimeouts: HeartbeatTimeouts;
   private staleCompletionNotes: StaleCompletionNotes;
@@ -291,15 +303,18 @@ export class RunEngine {
         processMarkedJitterInMs: options.queue?.concurrencySweeper?.processMarkedJitterInMs,
         scanCount: options.queue?.concurrencySweeper?.scanCount,
         callback: this.#concurrencySweeperCallback.bind(this),
+        onSweepComplete: this.#onConcurrencySweepComplete.bind(this),
       },
       shardCount: options.queue?.shardCount,
       queueMetrics: options.queue?.queueMetrics,
       masterQueueConsumersDisabled: options.queue?.masterQueueConsumersDisabled,
       masterQueueConsumersIntervalMs: options.queue?.masterQueueConsumersIntervalMs,
+      masterQueueConsumersIntervalFallbackMs: options.queue?.masterQueueConsumersIntervalFallbackMs,
       masterQueueCooloffPeriodMs: options.queue?.masterQueueCooloffPeriodMs,
       masterQueueCooloffCountThreshold: options.queue?.masterQueueCooloffCountThreshold,
       masterQueueConsumerDequeueCount: options.queue?.masterQueueConsumerDequeueCount,
       processWorkerQueueDebounceMs: options.queue?.processWorkerQueueDebounceMs,
+      scriptMetricsEnabled: options.queue?.scriptMetricsEnabled,
       dequeueBlockingTimeoutSeconds: options.queue?.dequeueBlockingTimeoutSeconds,
       meter: options.meter,
       ttlSystem: options.queue?.ttlSystem?.disabled
@@ -660,6 +675,24 @@ export class RunEngine {
       {
         description:
           "PENDING_EXECUTING snapshots whose heartbeat deadline passed before the run started, by whether the run was requeued or dropped",
+        unit: "runs",
+      }
+    );
+
+    this.strandedCheckDeferredCounter = this.meter.createCounter(
+      "run_engine.stranded_check.deferred",
+      {
+        description:
+          "Stranded-run candidates left for a later sweep because the sweep's check budget was spent",
+        unit: "runs",
+      }
+    );
+
+    this.strandedRunsReclaimedCounter = this.meter.createCounter(
+      "run_engine.stranded_runs.reclaimed",
+      {
+        description:
+          "Runs the concurrency sweeper found stranded off their queues while holding a slot, by result: requeued, failed because the dequeue budget was spent, or message_missing when the message was gone before the requeue",
         unit: "runs",
       }
     );
@@ -1396,6 +1429,10 @@ export class RunEngine {
             debounceClaimId = debounceResult.claimId;
             span.setAttribute("debounceClaimId", debounceClaimId);
           }
+        }
+
+        if (hasReservedPrismaJsonKey(context)) {
+          throw new ServiceValidationError(reservedPrismaJsonKeyMessage("context"), 400);
         }
 
         const status = parkedOnExternalDeploymentId
@@ -2447,6 +2484,7 @@ export class RunEngine {
     workerLane,
     environmentId,
     enforceDuplicateAttemptStart,
+    requiresRunToken,
     tx,
   }: {
     runId: string;
@@ -2459,6 +2497,7 @@ export class RunEngine {
     environmentId?: string;
     /** Force refusal of active attempts even when the global guard is log-only or off. */
     enforceDuplicateAttemptStart?: boolean;
+    requiresRunToken?: boolean;
     tx?: PrismaClientOrTransaction;
   }): Promise<EngineStartRunAttemptResult> {
     return this.runAttemptSystem.startRunAttempt({
@@ -2471,6 +2510,7 @@ export class RunEngine {
       workerLane,
       environmentId,
       enforceDuplicateAttemptStart,
+      requiresRunToken,
       tx,
     });
   }
@@ -3408,21 +3448,24 @@ export class RunEngine {
         });
         throw e;
       }
-      if (e instanceof SnapshotStateExpiredError) {
-        const run = await this.runStore.findRun(
-          { id: runId, ...(environmentId ? { runtimeEnvironmentId: environmentId } : {}) },
-          {
-            select: {
-              id: true,
-              status: true,
-              attemptNumber: true,
-              completedAt: true,
-              updatedAt: true,
-            },
-          },
-          prisma
-        );
-        if (run && isExpiredSnapshotOfFinishedRun(e, run.status)) {
+      if (e instanceof SnapshotStateExpiredError || isLatestSnapshotNotFound(e)) {
+        // Read the replica: lag can only leave the row non-final, which keeps the failure.
+        const where = {
+          id: runId,
+          ...(environmentId ? { runtimeEnvironmentId: environmentId } : {}),
+        };
+        const select = {
+          id: true,
+          status: true,
+          annotations: true,
+          attemptNumber: true,
+          completedAt: true,
+          updatedAt: true,
+        } satisfies Prisma.TaskRunSelect;
+        const run = tx
+          ? await this.runStore.findRun(where, { select }, tx)
+          : await this.#findRunPreferReplica(where, select);
+        if (run && isExpiredSnapshotOfFinishedRun(e, run)) {
           return executionDataFromFinishedRun(run);
         }
       }
@@ -3514,7 +3557,10 @@ export class RunEngine {
           });
           return result;
         } catch (retryError) {
-          if (retryError instanceof ExecutionSnapshotNotFoundError) {
+          if (
+            retryError instanceof ExecutionSnapshotNotFoundError &&
+            !(await this.#isAgedOutRedisPrimaryRun(runId, environmentId, organizationId))
+          ) {
             this.logger.error("getSnapshotsSince: since snapshot not found", {
               runId,
               snapshotId,
@@ -3535,7 +3581,11 @@ export class RunEngine {
 
       // Logged apart from failed reads so it alerts on its own: runners only send snapshot IDs the
       // engine gave them, so a miss means a forged or corrupted request. Alerting matches this exact message.
-      if (e instanceof ExecutionSnapshotNotFoundError) {
+      // An aged-out redis-primary run falls through to the expired-state handling below.
+      if (
+        e instanceof ExecutionSnapshotNotFoundError &&
+        !(await this.#isAgedOutRedisPrimaryRun(runId, environmentId, organizationId))
+      ) {
         this.logger.error("getSnapshotsSince: since snapshot not found", { runId, snapshotId });
         throw e;
       }
@@ -3546,6 +3596,54 @@ export class RunEngine {
         snapshotId,
       });
       return null;
+    }
+  }
+
+  // A finished run, flagged as born redis-primary, whose latest-snapshot read finds nothing: its
+  // state and residency marker aged out. Before the marker could age out, its reads threw
+  // SnapshotStateExpiredError. Only reached on a not-found; any failure here keeps the not-found.
+  // Scoped like the caller's read, so another environment's request still gets a not-found.
+  // Reads the replica: lag can only leave the row non-final or unflagged, which keeps the not-found.
+  async #isAgedOutRedisPrimaryRun(
+    runId: string,
+    environmentId?: string,
+    organizationId?: string
+  ): Promise<boolean> {
+    try {
+      const run = await this.#findRunPreferReplica(
+        { id: runId, ...(environmentId ? { runtimeEnvironmentId: environmentId } : {}) },
+        { status: true, annotations: true }
+      );
+      if (!run || !isFinalRunStatus(run.status) || !hasRedisPrimaryBirth(run.annotations)) {
+        return false;
+      }
+      await getLatestExecutionSnapshot(
+        this.readOnlyPrisma,
+        runId,
+        this.runStore,
+        environmentId,
+        organizationId
+      );
+      return false;
+    } catch (error) {
+      return isLatestSnapshotNotFound(error);
+    }
+  }
+
+  // Reads a run row from the replica. A replica error (not a miss) retries the writer, so a replica
+  // outage cannot turn a finished run into an error. A miss stays a miss: no writer read for it.
+  async #findRunPreferReplica<S extends Prisma.TaskRunSelect>(
+    where: Prisma.TaskRunWhereInput,
+    select: S
+  ): Promise<Prisma.TaskRunGetPayload<{ select: S }> | null> {
+    try {
+      return await this.runStore.findRun(where, { select }, this.readOnlyPrisma);
+    } catch (error) {
+      if (this.readOnlyPrisma === this.prisma) throw error;
+      this.logger.warn("Run row read failed on the replica, retrying on the writer", {
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return this.runStore.findRun(where, { select }, this.prisma);
     }
   }
 
@@ -3982,6 +4080,25 @@ export class RunEngine {
     };
   }
 
+  /**
+   * A production stall is guessed to be an OOM when the runtime cannot report one. The microVM
+   * lane reports its kills, so its stalls can be excluded from the guess.
+   */
+  async #treatStallAsOOM(runId: string, prisma: PrismaClientOrTransaction): Promise<boolean> {
+    if (!this.options.treatProductionExecutionStallsAsOOM) {
+      return false;
+    }
+    if (!this.options.microVmExecutionStallsAsOOMDisabled) {
+      return true;
+    }
+    const run = await this.runStore.findRun(
+      { id: runId },
+      { select: { annotations: true } },
+      prisma
+    );
+    return WorkerStampAnnotations.safeParse(run?.annotations).data?.workerLane !== "microvm";
+  }
+
   async #handleStalledSnapshot({
     runId,
     snapshotId,
@@ -4155,7 +4272,7 @@ export class RunEngine {
                   code: taskStalledErrorCode,
                   message: errorMessage,
                 } satisfies TaskRunInternalError)
-              : this.options.treatProductionExecutionStallsAsOOM
+              : (await this.#treatStallAsOOM(runId, prisma))
                 ? ({
                     type: "INTERNAL_ERROR",
                     code: "TASK_PROCESS_OOM_KILLED",
@@ -4545,8 +4662,19 @@ export class RunEngine {
 
   async #concurrencySweeperCallback(
     runIds: string[],
+    sweep?: ConcurrencySweep,
     completedAtOffsetMs: number = 1000 * 60 * 10
   ): Promise<Array<{ id: string; orgId: string }>> {
+    if (this.#strandedRunReclaimEnabled()) {
+      const [reclaimError] = await tryCatch(this.#reclaimStrandedRuns(runIds, sweep));
+      if (reclaimError) {
+        if (sweep) sweep.incomplete = true;
+        this.logger.error("Concurrency sweeper failed to reclaim stranded runs", {
+          error: reclaimError,
+        });
+      }
+    }
+
     const runs = await this.runStore.findRuns({
       where: {
         id: { in: boundedIn(runIds) },
@@ -4583,10 +4711,233 @@ export class RunEngine {
       }));
   }
 
+  #strandedRunReclaimEnabled(): boolean {
+    return this.options.queue?.concurrencySweeper?.strandedRunReclaimEnabled?.() === true;
+  }
+
+  /**
+   * A dequeue that fails after popping a run from its worker queue (the process dies, Redis refuses a
+   * write) leaves the run QUEUED and holding its concurrency slot, on no queue. Nothing else picks it
+   * up, so the sweeper requeues it.
+   */
+  async #reclaimStrandedRuns(runIds: string[], sweep?: ConcurrencySweep) {
+    const sweeper = this.options.queue?.concurrencySweeper;
+    const minAgeMs = sweeper?.strandedRunMinAgeMs ?? 10 * 60_000;
+    const confirmAfterMs = sweeper?.strandedRunConfirmMs ?? 2 * 60_000;
+    const maxChecks = Math.max(1, sweeper?.strandedRunMaxChecksPerSweep ?? 1_000);
+    const random = sweeper?.strandedRunSampleRandom ?? Math.random;
+    const queuedBefore = new Date(Date.now() - minAgeMs);
+
+    const candidates = await this.runStore.findRuns({
+      where: {
+        id: { in: boundedIn(runIds) },
+        status: "PENDING",
+        updatedAt: { lte: queuedBefore },
+        organizationId: { not: null },
+      },
+      select: { id: true, organizationId: true },
+    });
+
+    // Without a sweep (a direct call), the budget covers this call only.
+    const budget = sweep
+      ? await this.#strandedCheckBudget(sweep, maxChecks)
+      : newStrandedCheckBudget(maxChecks, new Map());
+
+    let deferred = 0;
+    for (const run of candidates) {
+      if (!budget) {
+        deferred++;
+        continue;
+      }
+      budget.candidates++;
+      // A suspect is checked once per sweep whatever the sampling; its share was reserved up front.
+      if (!budget.suspects.delete(run.id)) {
+        if (budget.sampled >= budget.sampleBudget || random() >= budget.sampleRate) {
+          deferred++;
+          continue;
+        }
+        budget.sampled++;
+      }
+
+      const [error] = await tryCatch(
+        this.#reclaimStrandedRun(run.id, run.organizationId!, queuedBefore, confirmAfterMs)
+      );
+      if (error) {
+        this.logger.error("Failed to reclaim a stranded run", { runId: run.id, error });
+      }
+    }
+
+    if (deferred > 0) {
+      this.strandedCheckDeferredCounter.add(deferred);
+    }
+  }
+
+  /**
+   * The stranded-check budget of `sweep`. In a backlog nearly every admitted run is a candidate, and
+   * each check costs a snapshot read plus a worker-queue scan, so a sweep checks at most `maxChecks`.
+   *
+   * Suspects (runs seen stranded once, awaiting confirmation) are checked first. They are read once
+   * per sweep from the run queue's suspect set, so they carry over between processes and restarts;
+   * at most half the budget, oldest first, is reserved for them. Every other candidate is checked with
+   * probability `remaining budget / candidates of the previous sweep`, not first come first served,
+   * because candidates arrive in the same order every sweep. The previous sweep's count is read from
+   * the run queue, so a process that has not swept recently samples from the latest count too. A
+   * deferred run is only delayed, never requeued. Returns undefined for a sweep older than the latest
+   * one: its candidates are deferred.
+   */
+  async #strandedCheckBudget(sweep: ConcurrencySweep, maxChecks: number) {
+    const latest = this.#strandedCheckSweep;
+    if (sweep.sequence === latest.sequence) return latest.budget;
+    if (sweep.sequence < latest.sequence) return undefined;
+
+    const budget = (async () => {
+      const previous = await latest.budget;
+      const [error, state] = await tryCatch(
+        this.runQueue.readStrandedSweepState(Math.ceil(maxChecks / 2))
+      );
+      if (error) {
+        this.logger.error("Failed to read stranded-run suspects; sampling only", { error });
+      }
+      return newStrandedCheckBudget(
+        maxChecks,
+        state?.suspects ?? new Map(),
+        state?.lastSweepCandidates ?? previous.candidates
+      );
+    })();
+    this.#strandedCheckSweep = { sequence: sweep.sequence, budget };
+    return budget;
+  }
+
+  /**
+   * Stores the finished sweep's candidate count, so the next sweep samples at the right rate. Drops
+   * the suspects it reserved checks for but never met as candidates: their runs started or finished,
+   * and left in place they would keep taking the reserved checks. After a partial sweep it keeps
+   * them, since an unmet suspect may be a stranded run on a page that failed.
+   */
+  async #onConcurrencySweepComplete(sweep: ConcurrencySweep) {
+    if (!this.#strandedRunReclaimEnabled()) return;
+    const latest = this.#strandedCheckSweep;
+    // A newer sweep already started here; its own completion will record.
+    if (latest.sequence > sweep.sequence) return;
+    // No page reached the callback, so the sweep had no candidates.
+    if (latest.sequence !== sweep.sequence) {
+      await this.runQueue.recordStrandedSweepCandidates(0);
+      return;
+    }
+    const budget = await latest.budget;
+    await this.runQueue.recordStrandedSweepCandidates(budget.candidates);
+    if (sweep.incomplete) return;
+    await this.runQueue.clearStrandedSuspectMembers([...budget.suspects.values()]);
+  }
+
+  async #reclaimStrandedRun(
+    runId: string,
+    orgId: string,
+    queuedBefore: Date,
+    confirmAfterMs: number
+  ) {
+    const check = async () => {
+      const snapshot = await getLatestExecutionSnapshot(
+        this.prisma,
+        runId,
+        this.runStore,
+        undefined,
+        orgId
+      );
+      if (snapshot.executionStatus !== "QUEUED" || snapshot.createdAt > queuedBefore) {
+        return { stranded: false as const };
+      }
+      const state = await this.runQueue.checkStrandedMessage({
+        orgId,
+        messageId: runId,
+        snapshotId: snapshot.id,
+        confirmAfterMs,
+      });
+      return { stranded: state === "stranded", snapshotId: snapshot.id };
+    };
+
+    // Check without the lock first: nearly every candidate is a healthy run waiting on a queue.
+    if (!(await check()).stranded) {
+      return;
+    }
+
+    await this.runLock.lock("reclaimStrandedRun", [runId], async () => {
+      const recheck = await check();
+      if (!recheck.stranded) {
+        return;
+      }
+
+      this.logger.warn(
+        "Requeueing a run stranded off its queues while holding a concurrency slot",
+        {
+          runId,
+          orgId,
+          snapshotId: recheck.snapshotId,
+        }
+      );
+
+      const failRun = () =>
+        this.runAttemptSystem.systemFailure({
+          runId,
+          organizationId: orgId,
+          error: {
+            type: "INTERNAL_ERROR",
+            code: "TASK_RUN_DEQUEUED_MAX_RETRIES",
+            message: `We tried to dequeue the run the maximum number of times but it wouldn't start executing`,
+          },
+        });
+
+      const message = await this.runQueue.readMessage(orgId, runId);
+      if (message && this.runQueue.isLastDequeueAttempt(message)) {
+        // Fail the run before its slot is released, not after a nack dead-letters it. If this
+        // process dies in between, the run is already final and the sweep releases a final run's
+        // slot; a dead-lettered run that is still PENDING is on no queue and no sweep finds it.
+        await failRun();
+        this.runQueue.recordDequeueAttemptsExhausted(message);
+        await this.runQueue.clearStrandedSuspect(runId, recheck.snapshotId);
+        this.strandedRunsReclaimedCounter.add(1, { result: "failed" });
+        return;
+      }
+
+      const requeued = await this.runQueue.nackMessage({ orgId, messageId: runId });
+      await this.runQueue.clearStrandedSuspect(runId, recheck.snapshotId);
+      if (requeued === undefined) {
+        // The message was gone by the time of the nack: nothing was requeued.
+        this.strandedRunsReclaimedCounter.add(1, { result: "message_missing" });
+        return;
+      }
+      if (requeued) {
+        this.strandedRunsReclaimedCounter.add(1, { result: "requeued" });
+        return;
+      }
+      // Only if the attempts changed since the read above: the nack dead-lettered the run.
+      await failRun();
+      this.strandedRunsReclaimedCounter.add(1, { result: "failed" });
+    });
+  }
+
   /** Call when an org's plan changes. Never throws. */
   invalidateBillingCache(orgId: string): void {
     this.billingCache.invalidate(orgId);
   }
+}
+
+type StrandedCheckBudget = ReturnType<typeof newStrandedCheckBudget>;
+
+/** `suspects` are checked regardless; the rest of `maxChecks` is sampled from the other candidates. */
+function newStrandedCheckBudget(
+  maxChecks: number,
+  suspects: Map<string, string>,
+  previousCandidates = 0
+) {
+  const sampleBudget = Math.max(0, maxChecks - suspects.size);
+  return {
+    candidates: 0,
+    sampled: 0,
+    sampleBudget,
+    sampleRate: previousCandidates > sampleBudget ? sampleBudget / previousCandidates : 1,
+    suspects,
+  };
 }
 
 type EnvInputs = {

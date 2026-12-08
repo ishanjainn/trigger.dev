@@ -15,8 +15,12 @@ const wireRecord = (record: TestOutRecord) =>
         headers: [],
       };
 
+/** Every request the loopback saw, served or refused, with its headers by lowercase name. */
+type LoopbackRequest = { method: string; url: string; headers: Record<string, string> };
+
 /** One `.in/append` the loopback served. */
 type LoopbackAppend = {
+  url: string;
   authorization: string | null;
   payload: {
     trigger?: string;
@@ -33,6 +37,31 @@ export type LoopbackOptions = {
   recordsStatus?: number;
   /** Holds every `.out` subscription until it settles. */
   outGate?: Promise<void>;
+  /** Answers 401 to a request whose `Authorization` this refuses, as the server does for a key it doesn't know. */
+  authorize?: (authorization: string | null) => boolean;
+  /**
+   * Answers a `POST /api/v1/sessions` in place of the default session. `attempt` counts the
+   * creates from 1, `body` is the parsed create payload; returning `undefined` keeps the default.
+   */
+  sessionCreate?: (attempt: number, body: unknown) => Response | undefined;
+  /**
+   * Holds an append's response (the record is already delivered) until the promise settles;
+   * `attempt` counts this message id's appends from 1.
+   */
+  holdAppendResponse?: (
+    messageId: string | undefined,
+    attempt: number
+  ) => Promise<void> | undefined;
+  /** Answers the append of a message id without the `seq` an older webapp or a lost idempotency claim leaves out. */
+  omitAppendSeq?: (messageId: string | undefined) => boolean;
+  /** Answers an append with this response instead, delivering nothing; `attempt` counts this message id's appends from 1. */
+  refuseAppend?: (messageId: string | undefined, attempt: number) => Response | undefined;
+  /**
+   * Another session, the one an app's `setSession` installs: an append that carries its
+   * token goes to that session's own `.in`, numbered from `firstSeq`, which no agent reads.
+   * Reads still serve the harness's session.
+   */
+  replacementSession?: { token: string; firstSeq: number };
 };
 
 /**
@@ -44,19 +73,67 @@ export type LoopbackOptions = {
  */
 export function loopback(harness: MockChatAgentHarness, options: LoopbackOptions = {}) {
   let nextSeq = options.firstSeq ?? 1;
-  const state = { recordReads: 0, appends: [] as LoopbackAppend[] };
+  let nextReplacementSeq = options.replacementSession?.firstSeq ?? 1;
+  let creates = 0;
+  const state = {
+    recordReads: 0,
+    appends: [] as LoopbackAppend[],
+    requests: [] as LoopbackRequest[],
+  };
+  const attempts = new Map<string | undefined, number>();
   const original = global.fetch;
   global.fetch = (async (url: string | URL, init?: RequestInit) => {
     const urlStr = typeof url === "string" ? url : url.toString();
-    if (urlStr.endsWith("/in/append")) {
-      const seq = nextSeq++;
-      const body = JSON.parse(String(init?.body));
-      state.appends.push({
-        authorization: new Headers(init?.headers).get("Authorization"),
-        payload: body.payload ?? {},
+    const headers = new Headers(init?.headers);
+    state.requests.push({
+      method: init?.method ?? "GET",
+      url: urlStr,
+      headers: Object.fromEntries(headers.entries()),
+    });
+    if (options.authorize && !options.authorize(headers.get("Authorization"))) {
+      return Response.json({ error: "Invalid or Missing API key" }, { status: 401 });
+    }
+    if (urlStr.endsWith("/api/v1/sessions") && init?.method === "POST") {
+      const body = JSON.parse(String(init.body));
+      const scripted = options.sessionCreate?.(++creates, body);
+      if (scripted) return scripted;
+      const now = new Date(1700000000000).toISOString();
+      return Response.json({
+        id: "session_loopback",
+        externalId: body.externalId ?? null,
+        type: body.type,
+        taskIdentifier: body.taskIdentifier,
+        tags: [],
+        metadata: null,
+        closedAt: null,
+        closedReason: null,
+        expiresAt: null,
+        createdAt: now,
+        updatedAt: now,
+        runId: "run_loopback",
+        publicAccessToken: "pat_loopback",
+        isCached: false,
       });
+    }
+    if (urlStr.endsWith("/in/append")) {
+      const body = JSON.parse(String(init?.body));
+      const messageId: string | undefined = body?.payload?.message?.id;
+      const attempt = (attempts.get(messageId) ?? 0) + 1;
+      attempts.set(messageId, attempt);
+      const refused = options.refuseAppend?.(messageId, attempt);
+      if (refused) return refused;
+      const authorization = headers.get("Authorization");
+      state.appends.push({ url: urlStr, authorization, payload: body.payload ?? {} });
+      if (
+        options.replacementSession &&
+        authorization === `Bearer ${options.replacementSession.token}`
+      ) {
+        return Response.json({ ok: true, seq: nextReplacementSeq++ });
+      }
+      const seq = nextSeq++;
       await harness.deliverInput(body, seq);
-      return Response.json({ ok: true, seq });
+      await options.holdAppendResponse?.(messageId, attempt);
+      return Response.json(options.omitAppendSeq?.(messageId) ? { ok: true } : { ok: true, seq });
     }
     if (urlStr.includes("/out/records")) {
       state.recordReads++;

@@ -1,8 +1,19 @@
 import { json } from "@remix-run/server-runtime";
 import { type RetrieveSessionResponseBody, UpdateSessionRequestBody } from "@trigger.dev/core/v3";
-import { Prisma } from "@trigger.dev/database";
+import {
+  Prisma,
+  hasReservedPrismaJsonKey,
+  reservedPrismaJsonKeyMessage,
+} from "@trigger.dev/database";
 import { z } from "zod";
 import { $replica, prisma } from "~/db.server";
+import {
+  UNSTORABLE_TEXT_MESSAGE,
+  hasUnstorableText,
+  isDecimalTagError,
+  isJsonTooDeeplyNestedError,
+  isUnstorableTextError,
+} from "~/utils/prismaErrors";
 import {
   SessionTriggerConfigSchema,
   sessionPinsInEffect,
@@ -111,6 +122,9 @@ const { action } = createActionApiRoute(
     if (reserved) {
       return json({ error: reserved }, { status: 422 });
     }
+    if (hasReservedPrismaJsonKey(body.metadata)) {
+      return json({ error: reservedPrismaJsonKeyMessage("metadata") }, { status: 400 });
+    }
 
     try {
       const updated = await prisma.session.update({
@@ -132,6 +146,23 @@ const { action } = createActionApiRoute(
         return json(
           { error: "A session with this externalId already exists in this environment" },
           { status: 409 }
+        );
+      }
+      // Prisma refused the caller's JSON before writing anything.
+      if (isJsonTooDeeplyNestedError(error)) {
+        return json({ error: "metadata is too deeply nested" }, { status: 400 });
+      }
+      if (isDecimalTagError(error, body.metadata)) {
+        return json({ error: "metadata is not valid JSON for storage" }, { status: 400 });
+      }
+      if (isUnstorableTextError(error)) {
+        return json(
+          {
+            error: hasUnstorableText(body.metadata)
+              ? "metadata is not valid JSON for storage"
+              : UNSTORABLE_TEXT_MESSAGE,
+          },
+          { status: 400 }
         );
       }
       throw error;

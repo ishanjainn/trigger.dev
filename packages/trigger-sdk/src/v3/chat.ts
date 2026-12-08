@@ -32,12 +32,14 @@ import type {
 } from "ai";
 
 import {
+  applySessionClosed,
   ChatSessionClient,
   countTurnSend,
   persistedStateOf,
   replacesUnfinishedTurn,
   runAction,
   sendTurnStart,
+  sendWithEvents,
   type ChatSessionState,
   type SessionCommandHost,
   type TranscriptCursor,
@@ -46,7 +48,10 @@ import {
   browserSessionPorts,
   byteLength,
   isAuthError,
+  isSessionClosedError,
   serializeInputChunk,
+  sessionClosedError,
+  sessionClosedReasonOf,
   type SessionPorts,
 } from "./chat-session-ports.js";
 import {
@@ -375,34 +380,6 @@ export type ChatTransportEvent =
       /** Milliseconds since the last turn-producing send on this chat (full turn latency). */
       sinceSendMs?: number;
     };
-
-/**
- * Detect the closed-session refusal from `.in/append`: HTTP 409 with the
- * stable `session_closed` code. Terminal — never retried.
- */
-function isSessionClosedError(error: unknown): boolean {
-  if (error === null || typeof error !== "object") return false;
-  const e = error as { name?: string; status?: number; code?: string };
-  return e.name === "TriggerApiError" && e.status === 409 && e.code === "session_closed";
-}
-
-function sessionClosedReasonOf(error: unknown): string | undefined {
-  if (error === null || typeof error !== "object") return undefined;
-  const reason = (error as { closedReason?: unknown }).closedReason;
-  return typeof reason === "string" ? reason : undefined;
-}
-
-/** The local form of the refusal, for sends the transport rejects itself. */
-function sessionClosedError(chatId: string, reason?: string): Error {
-  const err = new Error(
-    reason ? `Chat session ${chatId} is closed: ${reason}` : `Chat session ${chatId} is closed`
-  ) as Error & { name: string; status: number; code: string; closedReason?: string };
-  err.name = "TriggerApiError";
-  err.status = 409;
-  err.code = "session_closed";
-  if (reason) err.closedReason = reason;
-  return err;
-}
 
 /**
  * Detect a 404 from a session-PAT-authed call — i.e. the session doesn't
@@ -864,6 +841,9 @@ export class TriggerChatTransport implements ChatTransport<UIMessage> {
         this.renewSessionToken(chatId, state, isCurrent),
       outRecordsPages: (chatId, state, renewToken) =>
         this.outRecordsPages(chatId, state, renewToken),
+      steersInjected: (chatId, state, messageIds) =>
+        this.sessions.get(chatId)?.steersInjected(state, messageIds),
+      steersTaken: (chatId, state, inSeqs) => this.sessions.get(chatId)?.steersTaken(state, inSeqs),
       clientData: () => this.defaultMetadata,
       sendWithEvents: (chatId, source, extras, op) =>
         this.sendWithEvents(chatId, source, extras, op),
@@ -1504,12 +1484,18 @@ export class TriggerChatTransport implements ChatTransport<UIMessage> {
   /**
    * Registers a session client and forwards each of its commits to `onSessionChange`,
    * read at call time so `setOnSessionChange` takes effect. The callback gets a copy
-   * of the record, which the host owns.
+   * of the record, which the host owns. A snapshot change that leaves `persisted` as it
+   * was (a steering message sent or settled) is not a session change: each commit builds
+   * a new `persisted`, so the callback runs on those and no others.
    */
   private registerClient(client: ChatSessionClient): ChatSessionClient {
     this.sessions.set(client.chatId, client);
+    let reported = client.getSnapshot().persisted;
     client.subscribe(() => {
-      this._onSessionChange?.(client.chatId, { ...client.getSnapshot().persisted });
+      const { persisted } = client.getSnapshot();
+      if (persisted === reported) return;
+      reported = persisted;
+      this._onSessionChange?.(client.chatId, { ...persisted });
     });
     return client;
   }
@@ -1567,43 +1553,24 @@ export class TriggerChatTransport implements ChatTransport<UIMessage> {
   }
 
   /** Run a send op, emitting the terminal message-sent / message-send-failed event. */
-  private async sendWithEvents<T>(
+  private sendWithEvents<T>(
     chatId: string,
     source: ChatTransportSendSource,
     extras: { messageId?: string; partId?: string; bodyBytes?: number },
     op: () => Promise<T>
   ): Promise<T> {
-    const startedAt = Date.now();
-    try {
-      const result = await op();
-      const turnProducing =
-        source === "submit-message" || source === "regenerate-message" || source === "head-start";
-      if (turnProducing) {
-        this.lastTurnSends.set(chatId, { messageId: extras.messageId, at: Date.now() });
-      }
-      this.emitEvent({
-        type: "message-sent",
-        chatId,
-        timestamp: Date.now(),
-        source,
-        durationMs: Date.now() - startedAt,
-        ...extras,
-      });
-      return result;
-    } catch (error) {
-      const status = (error as { status?: unknown }).status;
-      this.emitEvent({
-        type: "message-send-failed",
-        chatId,
-        timestamp: Date.now(),
-        source,
-        error: error instanceof Error ? error : new Error(String(error)),
-        status: typeof status === "number" ? status : undefined,
-        durationMs: Date.now() - startedAt,
-        ...extras,
-      });
-      throw error;
-    }
+    const turnProducing =
+      source === "submit-message" || source === "regenerate-message" || source === "head-start";
+    return sendWithEvents(
+      (event) => this.emitEvent(event),
+      chatId,
+      source,
+      extras,
+      op,
+      turnProducing
+        ? () => this.lastTurnSends.set(chatId, { messageId: extras.messageId, at: Date.now() })
+        : undefined
+    );
   }
 
   /** Attribution fields for response-side events. */
@@ -1697,15 +1664,9 @@ export class TriggerChatTransport implements ChatTransport<UIMessage> {
     reason: string | undefined,
     source: "stream" | "append"
   ): void {
-    if (state.closed) return;
-
-    state.closed = true;
-    if (reason) state.closedReason = reason;
-    state.isStreaming = false;
-    state.turnStart = undefined;
-    state.activeInputSeq = undefined;
-    state.skipToTurnComplete = false;
-    state.supersededInputSeq = undefined;
+    if (!applySessionClosed(state, reason)) return;
+    // Before the commit below, so the subscribers hear of the close and the dropped steers once.
+    this.sessions.get(chatId)?.sessionClosed(state);
 
     this.emitEvent({
       type: "session-closed",

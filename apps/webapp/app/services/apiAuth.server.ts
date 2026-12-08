@@ -40,6 +40,7 @@ import { clientIpFromHeaders } from "@trigger.dev/rbac";
 import { isApiKeyInGraceWindow } from "./apiKeyGraceWindow.server";
 import { publicJwtActor, type PublicJwtActor } from "./publicJwtActor.server";
 import { publicTokenSecret } from "./publicTokenSubject.server";
+import { quarantinedSubjectRefusal, refuseQuarantinedApiKey } from "./quarantinedApiKey.server";
 import { isAdditionalApiKey } from "@trigger.dev/core/v3/apiKeys";
 import { isDefaultDevBranch, sanitizeBranchName } from "@trigger.dev/core/v3/utils/gitBranch";
 import {
@@ -107,6 +108,9 @@ export type ApiAuthenticationResultSuccess = {
   // the root key alone can name any user. `actor.pat` is the source PAT, which
   // tokens minted for the request inherit.
   actor?: PublicJwtActor;
+  // The sealed source organization access token of a public JWT exchanged from one, which tokens
+  // minted for the request inherit.
+  sourceOat?: string;
   // The root key that verified a public JWT, for audit attribution: its last 4 characters and its
   // SHA-256 hex, computed on demand. Never the key itself.
   jwtSigningKeyLast4?: string;
@@ -124,6 +128,8 @@ type LegacyApiKeyOptions = {
   branchName?: string;
   // Checked against an additional key's allowed IP ranges; see ApiKeyLookupOptions.
   clientIp: string | null;
+  // Names the route in the log line when a quarantined key is refused.
+  request?: Request;
 };
 
 /** Legacy API-key authentication with telemetry, noting the caller for audit logs. */
@@ -185,6 +191,7 @@ export async function authenticateApiRequestWithFailure(
       ...options,
       branchName,
       clientIp: clientIpFromHeaders(request.headers),
+      request,
     })
   );
 }
@@ -329,6 +336,15 @@ async function authenticateApiKeyWithFailure(
               error:
                 "This endpoint does not support restricted API keys. Use an API key with full environment access.",
             };
+          case "quarantined":
+            return {
+              ok: false,
+              error: refuseQuarantinedApiKey(
+                resolution.apiKeyId,
+                resolution.expiresAt,
+                options.request
+              ),
+            };
           // A disallowed IP gets the same answer as an unknown key, so the key's validity stays hidden.
           case "ip-not-allowed":
           case "not-found":
@@ -393,6 +409,11 @@ export async function authenticateApiKeyRequest(
   }
   if (result.subject.type === "runToken") {
     return { ok: false, status: 401, error: "Run tokens are not accepted for this endpoint" };
+  }
+  // No resource scope is checked here, so a quarantined key, which may only trigger, is refused.
+  const quarantined = quarantinedSubjectRefusal(result.subject, request);
+  if (quarantined) {
+    return { ok: false, status: 403, error: quarantined };
   }
 
   return {

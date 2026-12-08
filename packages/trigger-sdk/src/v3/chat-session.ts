@@ -1,4 +1,5 @@
 import type { UIMessage, UIMessageChunk } from "ai";
+import { NO_STEERS, PendingSteers } from "./chat-pending-steers.js";
 import { byteLength, serializeInputChunk } from "./chat-session-ports.js";
 import {
   closedStream,
@@ -11,6 +12,7 @@ import type {
   ChatActionOptions,
   ChatSessionPersistedState,
   ChatTaskWirePayload,
+  ChatTransportEvent,
   ChatTransportSendSource,
 } from "./chat.js";
 
@@ -66,12 +68,20 @@ export type TranscriptCursor = { lastEventId: string; lastInEventId: string | un
 
 /**
  * What a view bound to a session reads. Replaced only where the transport reports
- * a session change, never per chunk: the cursor advances on every record, and a
- * snapshot that followed it would re-render every bound view once per chunk.
+ * a session change, and when a steering message is sent or settles; never per chunk:
+ * the cursor advances on every record, and a snapshot that followed it would
+ * re-render every bound view once per chunk.
  */
 export type ChatSessionSnapshot = {
   readonly chatId: string;
   readonly persisted: ChatSessionPersistedState;
+  /**
+   * The ids of the steering messages sent and not yet taken by the agent, oldest first:
+   * one that was injected into the running turn, folded into it, or answered by a turn
+   * of its own has left. Not persisted: a reloaded session starts with none, and so does a
+   * session replaced through `setSession` or closed.
+   */
+  readonly pendingSteerIds: readonly string[];
 };
 
 /**
@@ -214,22 +224,100 @@ export type SessionCommandHost = SessionStreamHost & {
 };
 
 /**
+ * What the client's own commands (`steer`, `stop`) read from the host that owns it: a
+ * server client is built on this much, a transport's `SessionCommandHost` is more.
+ */
+export type ClientCommandHost = Pick<
+  SessionCommandHost,
+  "clientData" | "sendWithEvents" | "callWithAuthRetry" | "streams"
+> & {
+  ports: {
+    endpoint: SessionCommandHost["ports"]["endpoint"];
+    tabs: Pick<SessionCommandHost["ports"]["tabs"], "release">;
+  };
+};
+
+/**
+ * Flips a session's state to closed, terminally: nothing streams, and no stop gate or
+ * turn is outstanding. False when it was closed already, and nothing changed.
+ */
+export function applySessionClosed(state: ChatSessionState, reason: string | undefined): boolean {
+  if (state.closed) return false;
+  state.closed = true;
+  if (reason) state.closedReason = reason;
+  state.isStreaming = false;
+  state.turnStart = undefined;
+  state.activeInputSeq = undefined;
+  state.skipToTurnComplete = false;
+  state.supersededInputSeq = undefined;
+  return true;
+}
+
+/**
+ * Runs a send op and emits its terminal `message-sent` / `message-send-failed` event.
+ * `onSent` runs once the op has landed, before the event. `async` with the op's own
+ * await, so a wrapper that returns this promise keeps the caller's microtask turns.
+ */
+export async function sendWithEvents<T>(
+  emit: (event: ChatTransportEvent) => void,
+  chatId: string,
+  source: ChatTransportSendSource,
+  extras: { messageId?: string; partId?: string; bodyBytes?: number },
+  op: () => Promise<T>,
+  onSent?: () => void
+): Promise<T> {
+  const startedAt = Date.now();
+  try {
+    const result = await op();
+    onSent?.();
+    emit({
+      type: "message-sent",
+      chatId,
+      timestamp: Date.now(),
+      source,
+      durationMs: Date.now() - startedAt,
+      ...extras,
+    });
+    return result;
+  } catch (error) {
+    const status = (error as { status?: unknown }).status;
+    emit({
+      type: "message-send-failed",
+      chatId,
+      timestamp: Date.now(),
+      source,
+      error: error instanceof Error ? error : new Error(String(error)),
+      status: typeof status === "number" ? status : undefined,
+      durationMs: Date.now() - startedAt,
+      ...extras,
+    });
+    throw error;
+  }
+}
+
+/**
  * One chat's session state: the live internal record the transport reads and
- * writes as records arrive, and a snapshot of it that changes only on `commit`.
+ * writes as records arrive, and a snapshot of it that changes only on `commit`
+ * and when a steering message is sent or settles.
  */
 export class ChatSessionClient {
   private current: ChatSessionState;
   private snapshot: ChatSessionSnapshot;
   private readonly listeners = new Set<() => void>();
+  private readonly steers = new PendingSteers((ids) => this.pendingSteersChanged(ids));
 
   constructor(
     readonly chatId: string,
-    private readonly host: SessionCommandHost,
+    private readonly host: ClientCommandHost,
     record: ChatSessionPersistedState,
     cursor?: TranscriptCursor
   ) {
     this.current = stateFromRecord(record, cursor);
-    this.snapshot = { chatId, persisted: persistedStateOf(this.current) };
+    this.snapshot = {
+      chatId,
+      persisted: persistedStateOf(this.current),
+      pendingSteerIds: NO_STEERS,
+    };
   }
 
   /** The live record. Mutated in place as records arrive, with no snapshot change until `commit`. */
@@ -250,7 +338,11 @@ export class ChatSessionClient {
     return this.snapshot;
   }
 
-  /** Calls `onChange` at each `commit`; returns the unsubscribe. */
+  /**
+   * Calls `onChange` each time the snapshot is replaced: at each `commit`, and when
+   * `pendingSteerIds` changes (which keeps the same `persisted` object, so a subscriber
+   * that saves the record can tell the two apart). Returns the unsubscribe.
+   */
   subscribe(onChange: () => void): () => void {
     this.listeners.add(onChange);
     return () => {
@@ -265,9 +357,21 @@ export class ChatSessionClient {
    */
   hydrate(record: ChatSessionPersistedState, cursor?: TranscriptCursor): ChatSessionState {
     const hydrated = stateFromRecord(record, cursor);
+    // The steers sent on the replaced session belong to a stream no one follows now, as
+    // after a reload. Dropped with the same commit, so the subscribers hear of one change.
+    this.dropPendingSteers();
     this.current = hydrated;
     this.commit();
     return hydrated;
+  }
+
+  /**
+   * Whatever `state`, the session just closed, was waiting on will not come: its steers
+   * are dropped, ahead of the commit the caller makes for the close. Only for the live
+   * state: a close that reaches a state the app has replaced says nothing about this one.
+   */
+  sessionClosed(state: ChatSessionState): void {
+    if (state === this.current) this.dropPendingSteers();
   }
 
   /**
@@ -305,8 +409,52 @@ export class ChatSessionClient {
    * state that is no longer the live one.
    */
   commit(state: ChatSessionState = this.current): void {
-    this.snapshot = { chatId: this.chatId, persisted: persistedStateOf(state) };
+    this.replaceSnapshot({ ...this.snapshot, persisted: persistedStateOf(state) });
+  }
+
+  private replaceSnapshot(next: ChatSessionSnapshot): void {
+    this.snapshot = next;
     for (const listener of [...this.listeners]) listener();
+  }
+
+  /** Forgets every pending steer, and sets the snapshot's list without telling the subscribers. */
+  private dropPendingSteers(): void {
+    this.steers.drop();
+    if (this.snapshot.pendingSteerIds.length > 0) {
+      this.snapshot = { ...this.snapshot, pendingSteerIds: NO_STEERS };
+    }
+  }
+
+  /** The pending steers' ids changed: the snapshot is replaced, its `persisted` untouched. */
+  private pendingSteersChanged(ids: readonly string[]): void {
+    this.replaceSnapshot({ ...this.snapshot, pendingSteerIds: ids });
+  }
+
+  /**
+   * The agent injected these messages into the running turn (`PendingSteers.injected`).
+   * `state` is the reading stream's own: one that outlived a `setSession` reads the
+   * replaced session, whose markers say nothing about this one's steers.
+   */
+  steersInjected(state: ChatSessionState, messageIds: readonly string[]): void {
+    if (this.readsCurrentSession(state)) this.steers.injected(messageIds);
+  }
+
+  /**
+   * A turn started for the messages appended at these `.in` seqs, or a `turn-join` folded
+   * them into the running turn (`PendingSteers.taken`). Ignored from a replaced session's
+   * stream, as in `steersInjected`: its seqs number another session's `.in`.
+   */
+  steersTaken(state: ChatSessionState, inSeqs: readonly number[]): void {
+    if (this.readsCurrentSession(state)) this.steers.taken(inSeqs);
+  }
+
+  /**
+   * Whether a stream holding `state` reads the live session. The state has no session
+   * id, so the token stands for it: another session has another token, while `setSession`
+   * installing the same session again builds a new state with the same one.
+   */
+  private readsCurrentSession(state: ChatSessionState): boolean {
+    return state === this.current || state.publicAccessToken === this.current.publicAccessToken;
   }
 
   /**
@@ -334,19 +482,34 @@ export class ChatSessionClient {
 
     const partId = crypto.randomUUID();
     const serializedBody = serializeInputChunk({ kind: "message", payload: wirePayload });
+    // Awaited inside an async function, as before steers were tracked: returning the
+    // append's promise directly would resolve the send, and fire `message-sent`, a
+    // microtask turn earlier.
     const send = async (token: string) => {
-      await this.host.ports.endpoint.appendInput({ chatId, token, body: serializedBody, partId });
+      const inSeq = await this.host.ports.endpoint.appendInput({
+        chatId,
+        token,
+        body: serializedBody,
+        partId,
+      });
+      return inSeq;
     };
 
+    // Listed from the send, not the acknowledgement: the agent can inject it before
+    // the append's response is back, and that injection must find it to clear it. After
+    // the body is built, since a body that cannot be serialised throws and never sends.
+    const pending = this.steers.track(message.id);
     try {
-      await this.host.sendWithEvents(
+      const inSeq = await this.host.sendWithEvents(
         chatId,
         "steer",
         { messageId: message.id, partId, bodyBytes: byteLength(serializedBody) },
         () => this.host.callWithAuthRetry(chatId, state, send)
       );
+      this.steers.acknowledge(pending, inSeq);
       return true;
     } catch {
+      this.steers.fail(pending);
       return false;
     }
   }

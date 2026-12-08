@@ -1,5 +1,7 @@
 import {
   createPublicTokenSubjectCodec,
+  createSourceApiKeyCodec,
+  createSourceOrganizationAccessTokenCodec,
   createSourcePersonalAccessTokenCodec,
   type PublicTokenSubjectCodec,
   type SealedIdCodec,
@@ -37,6 +39,32 @@ function getSourcePersonalAccessTokenCodec(): SealedIdCodec {
 export const sourcePersonalAccessTokens: SealedIdCodec = {
   encode: (tokenId) => getSourcePersonalAccessTokenCodec().encode(tokenId),
   decode: (sealed) => getSourcePersonalAccessTokenCodec().decode(sealed),
+};
+
+let sourceApiKeyCodec: SealedIdCodec | undefined;
+
+/** Seals and opens the scoped API key (`key`) in public tokens minted for an `sk_` key. */
+export const sourceApiKeys: SealedIdCodec = {
+  encode: (apiKeyId) =>
+    (sourceApiKeyCodec ??= createSourceApiKeyCodec(publicTokenSecret())).encode(apiKeyId),
+  decode: (sealed) =>
+    (sourceApiKeyCodec ??= createSourceApiKeyCodec(publicTokenSecret())).decode(sealed),
+};
+
+let sourceOrganizationAccessTokenCodec: SealedIdCodec | undefined;
+
+/** Seals and opens the source organization access token id (`act.oat`) in public tokens. */
+export const sourceOrganizationAccessTokens: SealedIdCodec = {
+  encode: (tokenId) => {
+    sourceOrganizationAccessTokenCodec ??=
+      createSourceOrganizationAccessTokenCodec(publicTokenSecret());
+    return sourceOrganizationAccessTokenCodec.encode(tokenId);
+  },
+  decode: (sealed) => {
+    sourceOrganizationAccessTokenCodec ??=
+      createSourceOrganizationAccessTokenCodec(publicTokenSecret());
+    return sourceOrganizationAccessTokenCodec.decode(sealed);
+  },
 };
 
 export function publicTokenSubject(environmentId: string): string {

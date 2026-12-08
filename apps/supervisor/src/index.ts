@@ -50,7 +50,9 @@ import { register } from "./metrics.js";
 import { PodCleaner } from "./services/podCleaner.js";
 import { GuestSnapshotCleaner } from "./services/guestSnapshotCleaner.js";
 import { FailedPodHandler } from "./services/failedPodHandler.js";
+import { RunnerIdentity } from "./services/runnerIdentity.js";
 import { RunnerKillReporter } from "./services/runnerKills.js";
+import { RUNNER_RUNS_REDIS_COMMAND_TIMEOUT_MS, RunnerRuns } from "./services/runnerRuns.js";
 import { dequeuedRun, RunReleaser } from "./services/runReleases.js";
 import { WorkloadNotCreatedError } from "./workloadManager/createErrors.js";
 import { DequeueDrain } from "./services/dequeueDrain.js";
@@ -157,9 +159,12 @@ class ManagedSupervisor {
 
   private readonly podCleaner?: PodCleaner;
   private readonly guestSnapshotCleaner?: GuestSnapshotCleaner;
+  private readonly runnerIdentity?: RunnerIdentity;
   private readonly failedPodHandler?: FailedPodHandler;
   private readonly backpressureMonitors: BackpressureMonitor[] = [];
   private readonly backpressureRedis?: Redis;
+  private readonly runnerRunsRedis?: Redis;
+  private readonly runnerRuns?: RunnerRuns;
 
   private readonly isKubernetes = isKubernetesEnvironment(env.KUBERNETES_FORCE_ENABLED);
   private readonly warmStartUrl = env.TRIGGER_WARM_START_URL;
@@ -181,6 +186,7 @@ class ManagedSupervisor {
       MANAGED_WORKER_SECRET,
       DOCKER_REGISTRY_PASSWORD,
       TRIGGER_DEQUEUE_BACKPRESSURE_REDIS_PASSWORD,
+      RUNNER_RUNS_REDIS_PASSWORD,
       WORKLOAD_TOKEN_SECRET,
       WORKLOAD_TOKEN_SECRET_PREVIOUS,
       WORKLOAD_TOKEN_SECRETS,
@@ -230,10 +236,30 @@ class ManagedSupervisor {
         : new DockerResourceMonitor(new Docker())
       : new NoopResourceMonitor();
 
+    if (env.RUNNER_RUNS_REDIS_HOST) {
+      this.runnerRunsRedis = new Redis({
+        host: env.RUNNER_RUNS_REDIS_HOST,
+        port: env.RUNNER_RUNS_REDIS_PORT,
+        username: env.RUNNER_RUNS_REDIS_USERNAME,
+        password: env.RUNNER_RUNS_REDIS_PASSWORD,
+        ...(env.RUNNER_RUNS_REDIS_TLS_DISABLED ? {} : { tls: {} }),
+        // Every call is best effort, so fail it fast rather than queue, wait on or replay it.
+        enableOfflineQueue: false,
+        autoResendUnfulfilledCommands: false,
+        maxRetriesPerRequest: 1,
+        commandTimeout: RUNNER_RUNS_REDIS_COMMAND_TIMEOUT_MS,
+      });
+      this.runnerRunsRedis.on("error", (error) =>
+        this.logger.error("Runner runs redis error", { error: error.message })
+      );
+      this.runnerRuns = new RunnerRuns(this.runnerRunsRedis);
+    }
+
     if (this.isKubernetes && env.RUNNER_KILL_REPORTS_ENABLED) {
       const killReporter = new RunnerKillReporter({
         register,
         client: () => this.workerSession.httpClient,
+        runnerRuns: this.runnerRuns,
       });
       this.runnerKillReporter = killReporter;
       // Separate from the run CRD manager: the process that sees Runners fail need not run them.
@@ -241,6 +267,9 @@ class ManagedSupervisor {
         this.runnerKillInformer = new RunnerKillInformer({
           namespace: env.KUBERNETES_NAMESPACE,
           onRunnerKilled: (runnerId, kill) => void killReporter.onRunnerKilled(runnerId, kill),
+          onRunnerDeleted: this.runnerRuns
+            ? (runnerId) => this.runnerRuns!.forget(runnerId)
+            : undefined,
           ...(env.KUBERNETES_RUN_CRD_ENABLED
             ? { onRunnerStartFailed: (failure) => void this.reportStartFailure(failure) }
             : {}),
@@ -732,8 +761,19 @@ class ManagedSupervisor {
       });
     }
 
+    // On guest cells the run operator names the runner behind a workload request from its own
+    // pod watch, answering only for this node. Without it the runner id header is used, as the
+    // container lane and Docker do for now.
+    if (env.RUNNER_IDENTITY_OPERATOR_URL && env.TRIGGER_WORKLOAD_API_ENABLED) {
+      this.runnerIdentity = new RunnerIdentity({
+        url: env.RUNNER_IDENTITY_OPERATOR_URL,
+        tokenPath: env.RUNNER_IDENTITY_TOKEN_PATH,
+      });
+    }
+
     // Responds to workload requests only
     this.workloadServer = new WorkloadServer({
+      runnerIdentity: this.runnerIdentity,
       workerStamp,
       port: env.TRIGGER_WORKLOAD_API_PORT_INTERNAL,
       host: env.TRIGGER_WORKLOAD_API_HOST_INTERNAL,
@@ -744,6 +784,7 @@ class ManagedSupervisor {
       retireRunner: this.runCrdManager
         ? (runnerId, uid) => this.runCrdManager!.deleteFailedRunner(runnerId, uid)
         : undefined,
+      runnerRuns: this.runnerRuns,
       wideEventOpts: this.wideEventOpts,
       wideEventsNoisyRoutes: this.wideEventsNoisyRoutes,
       continueRetryBudgetMs: env.TRIGGER_CONTINUE_RETRY_BUDGET_MS,
@@ -1287,6 +1328,7 @@ class ManagedSupervisor {
         domain: env.TRIGGER_WORKLOAD_API_DOMAIN,
         port: env.TRIGGER_WORKLOAD_API_PORT_INTERNAL,
       });
+      await this.runnerIdentity?.start();
       await this.workloadServer.start();
     } else {
       this.logger.warn("Workload API disabled");
@@ -1333,12 +1375,14 @@ class ManagedSupervisor {
     // Optional services
     this.backpressureMonitors.forEach((m) => m.stop());
     await this.backpressureRedis?.quit();
+    await this.runnerRunsRedis?.quit();
     await this.podCleaner?.stop();
     this.guestSnapshotCleaner?.stop();
     await this.failedPodHandler?.stop();
 
     // Last: it waits for the requests in flight, which can take until the timeout.
     await this.workloadServer.stop();
+    await this.runnerIdentity?.stop();
     await this.metricsServer?.stop();
   }
 }

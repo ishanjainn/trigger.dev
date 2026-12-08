@@ -58,6 +58,8 @@ import {
   generateSpanId,
   generateTraceId,
   getNowInNanoseconds,
+  omitWaitpointCallbackUrls,
+  omitWaitpointCallbackUrlsFromText,
   parseEventsField,
   removePrivateProperties,
 } from "./common.server";
@@ -2604,6 +2606,7 @@ export class ClickhouseEventRepository implements IEventRepository {
         span = {
           spanId: spanId,
           parentId: record.parent_span_id ? record.parent_span_id : null,
+          runId: record.run_id,
           message: record.message,
           isError: false,
           isPartial: true, // Partial by default, can only be set to false
@@ -2724,7 +2727,7 @@ export class ClickhouseEventRepository implements IEventRepository {
       return {};
     }
 
-    return JSON.parse(attributes_text) as Record<string, unknown>;
+    return omitWaitpointCallbackUrls(JSON.parse(attributes_text) as Record<string, unknown>);
   }
 
   #applyAncestorOverrides<TSpanSummary extends SpanSummaryCommon>(
@@ -3367,7 +3370,7 @@ export class ClickhouseEventRepository implements IEventRepository {
         level: clickhouseKindToLevel(row.kind),
         message: row.message,
         isError: row.status === "ERROR",
-        propertiesText: row.attributes_text ?? "",
+        propertiesText: omitWaitpointCallbackUrlsFromText(row.attributes_text ?? ""),
       };
     }
   }

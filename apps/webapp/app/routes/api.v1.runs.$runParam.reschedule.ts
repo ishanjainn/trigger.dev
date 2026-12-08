@@ -20,7 +20,7 @@ const ParamsSchema = z.object({
 
 export async function action({ request, params }: ActionFunctionArgs) {
   if (request.method.toUpperCase() !== "POST") {
-    return { status: 405, body: "Method Not Allowed" };
+    return json({ error: "Method Not Allowed" }, { status: 405 });
   }
 
   const authResult = await authenticateApiKeyWithScope(request, {
@@ -38,7 +38,8 @@ export async function action({ request, params }: ActionFunctionArgs) {
     return json({ error: "Invalid or missing run ID" }, { status: 400 });
   }
 
-  const anyBody = await request.json();
+  // A body that isn't JSON fails the schema below as a 400.
+  const anyBody = await request.json().catch(() => undefined);
   const body = RescheduleRunRequestBody.safeParse(anyBody);
   if (!body.success) {
     return json({ error: "Invalid request body" }, { status: 400 });
@@ -122,7 +123,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
         }
         const apiVersion = getApiVersion(request);
         const presenter = new ApiRetrieveRunPresenter(apiVersion);
-        const result = await presenter.call(run, env);
+        const result = await presenter.call(run, env, authenticationResult.ability);
         if (!result) {
           return json({ error: "Run not found" }, { status: 404 });
         }
@@ -142,7 +143,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
         }
         const apiVersion = getApiVersion(request);
         const presenter = new ApiRetrieveRunPresenter(apiVersion);
-        const result = await presenter.call(run, env);
+        const result = await presenter.call(run, env, authenticationResult.ability);
         if (!result) {
           return json({ error: "Run not found" }, { status: 404 });
         }

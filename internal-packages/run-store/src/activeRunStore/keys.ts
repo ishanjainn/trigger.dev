@@ -1,0 +1,130 @@
+/**
+ * The active run store's keys.
+ *
+ * Every key in the run's slot carries the run's tag `{T}`, the tag the snapshot store already gives
+ * the run's snapshot keys, so that one script in one slot can change all of them. The repairable
+ * entries (span id, parent span id, children by parent, batch members) live in other slots and are
+ * not keys of the run's slot. No key's slot is derived from an organisation, an environment or a
+ * project alone: the span entry's tag comes from the environment id with the span id.
+ * The run's snapshot entries and residency marker keep the snapshot store's own keys
+ * (`snapshotKeys`, `residencyKey`), so its readers read them.
+ *
+ * The repairable entries and their bookkeeping, none of them a key of `activeRunWriteKeys`:
+ * - `activeRunSpanEntryKey(environmentId, spanId)`: a string holding the run id, tagged by the
+ *   environment id with the span id;
+ * - `activeRunParentSpanEntryKey(parentSpanId)`: a set of run ids, tagged by the parent span id;
+ * - `activeRunUnsettledStreamKey(partition)`: the partition's stream of runs whose entries may not
+ *   all be written yet, shared by every run of the partition and never given a lifetime;
+ * - `activeRunRepairLeaseKey()`: the repair reader's fleet lease, the only one of them with a
+ *   lifetime.
+ */
+import { pendingChangeIndexKeyForRun, pendingChangeKey } from "../clickhouseFeed.js";
+import { partitionTag, residencyKey, runToPartition, snapshotKeys } from "../snapshotKeys.js";
+
+const ACTIVE_RUN_NAMESPACE = "arun:v1";
+
+function runTag(runId: string): string {
+  return partitionTag(runToPartition(runId));
+}
+
+/** The record: a hash with one field per column. */
+export function activeRunRecordKey(runId: string): string {
+  return `${ACTIVE_RUN_NAMESPACE}:rec:{${runTag(runId)}}:${runId}`;
+}
+
+/**
+ * The run's change sequence, a string of decimal digits: 1 at the create, raised by one in every
+ * committed write, never restarted.
+ */
+export function activeRunChangeSequenceKey(runId: string): string {
+  return `${ACTIVE_RUN_NAMESPACE}:cs:{${runTag(runId)}}:${runId}`;
+}
+
+/**
+ * The run's block edges: a hash with one field per edge, named `<waitpointId>:<batchIndex>` (an
+ * empty string for no batch index), whose value is the edge's columns as JSON.
+ */
+export function activeRunEdgesKey(runId: string): string {
+  return `${ACTIVE_RUN_NAMESPACE}:edge:{${runTag(runId)}}:${runId}`;
+}
+
+/** The run's waitpoint connections: a set of waitpoint ids. */
+export function activeRunConnectionsKey(runId: string): string {
+  return `${ACTIVE_RUN_NAMESPACE}:conn:{${runTag(runId)}}:${runId}`;
+}
+
+/**
+ * The waitpoint index: a sorted set of the ids of the runs blocked on the waitpoint, in the
+ * waitpoint's own slot, every score 0, so its members are in byte order and are read in pages. It
+ * is not a key of any run's slot.
+ */
+export function activeRunWaitpointIndexKey(waitpointId: string): string {
+  return `${ACTIVE_RUN_NAMESPACE}:wpr:{${runTag(waitpointId)}}:${waitpointId}`;
+}
+
+/** The keys of `activeRunWriteKeys` up to the residency marker. */
+const RUN_SLOT_BASE_KEY_COUNT = 9;
+/** The position, from 1, of the edges key in `activeRunWriteKeys`. */
+export const EDGES_KEY_POSITION = RUN_SLOT_BASE_KEY_COUNT + 1;
+/** The position, from 1, of the connections key in `activeRunWriteKeys`. */
+export const CONNECTIONS_KEY_POSITION = RUN_SLOT_BASE_KEY_COUNT + 2;
+
+/**
+ * How many keys every write script of this store takes first, in the order of `activeRunWriteKeys`.
+ */
+export const ACTIVE_RUN_WRITE_KEY_COUNT = CONNECTIONS_KEY_POSITION;
+
+/**
+ * The `KEYS` of every write script of this store, in this fixed order: the record, the change
+ * sequence, the feed's pending change and its partition's index, the snapshot keys `e`, `idx`,
+ * `cur` and `seq`, the residency marker, the edges and the connections. `WRITE_FRAME_LUA` binds
+ * them by position.
+ *
+ * A later key that several writes need is appended at the end of this list and
+ * `ACTIVE_RUN_WRITE_KEY_COUNT` raised. A key only one script needs goes after these keys in that
+ * script's own call, and its Lua addresses it as `KEYS[<count> + n]` with
+ * `ACTIVE_RUN_WRITE_KEY_COUNT` interpolated into the Lua string, so appending a key here moves no
+ * script's own keys.
+ */
+export function activeRunWriteKeys(runId: string): string[] {
+  const snapshot = snapshotKeys(runId);
+  return [
+    activeRunRecordKey(runId),
+    activeRunChangeSequenceKey(runId),
+    pendingChangeKey(runId),
+    pendingChangeIndexKeyForRun(runId),
+    snapshot.e,
+    snapshot.idx,
+    snapshot.cur,
+    snapshot.seq,
+    residencyKey(runId),
+    activeRunEdgesKey(runId),
+    activeRunConnectionsKey(runId),
+  ];
+}
+
+/** The run id of the run with this span id in this environment: a string. */
+export function activeRunSpanEntryKey(environmentId: string, spanId: string): string {
+  const tag = partitionTag(runToPartition(`${environmentId}:${spanId}`));
+  return `${ACTIVE_RUN_NAMESPACE}:span:{${tag}}:${environmentId}:${spanId}`;
+}
+
+/** The ids of the runs with this parent span id: a set. */
+export function activeRunParentSpanEntryKey(parentSpanId: string): string {
+  return `${ACTIVE_RUN_NAMESPACE}:pspan:{${partitionTag(runToPartition(parentSpanId))}}:${parentSpanId}`;
+}
+
+/** The partition's stream of runs listed for repair, one entry per create with field `runId`. */
+export function activeRunUnsettledStreamKey(partition: number): string {
+  return `${ACTIVE_RUN_NAMESPACE}:unsettled:{${partitionTag(partition)}}`;
+}
+
+/** The stream of the run's partition. It carries the run's tag, so the run's scripts can add to it. */
+export function activeRunUnsettledStreamKeyForRun(runId: string): string {
+  return activeRunUnsettledStreamKey(runToPartition(runId));
+}
+
+/** Only the holder of this fleet-wide lease runs the repair reader. */
+export function activeRunRepairLeaseKey(): string {
+  return `${ACTIVE_RUN_NAMESPACE}:repair:lease`;
+}

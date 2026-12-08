@@ -142,7 +142,7 @@ webapp:
     #
     # Example: PostgreSQL SSL with custom CA certificate
     # - name: NODE_EXTRA_CA_CERTS
-    #   value: "/etc/ssl/certs/postgres-ca.crt"
+    #   value: "/etc/trigger/ca/postgres-ca.crt"
 
   # Extra volumes for the webapp pod
   extraVolumes:
@@ -172,9 +172,10 @@ webapp:
     #   mountPath: /etc/secrets
     #   readOnly: true
     #
-    # Example: PostgreSQL SSL CA certificate mount
+    # Example: PostgreSQL SSL CA certificate mount (its own directory: mounting over
+    # /etc/ssl/certs would hide the image's system CA bundle)
     # - name: postgres-ca-cert
-    #   mountPath: /etc/ssl/certs
+    #   mountPath: /etc/trigger/ca
     #   readOnly: true
 
   # ServiceMonitor for Prometheus monitoring
@@ -184,6 +185,33 @@ webapp:
     path: "/metrics"
     labels: {}
     basicAuth: {}
+
+  # Database migrations (PostgreSQL and ClickHouse)
+  migrations:
+    # How migrations run:
+    #   startup - every webapp pod runs them when it starts. Pods that start together take turns:
+    #             one holds a lock in PostgreSQL and migrates, the others wait for it.
+    #   job     - a pre-install/pre-upgrade hook Job runs them once and the webapp pods skip them.
+    #             Needs an external PostgreSQL and ClickHouse (postgres.deploy=false and
+    #             clickhouse.deploy=false), because the Job runs before this release's own
+    #             resources exist. Pass `--timeout` to helm with room for your longest migration.
+    mode: startup
+    # Settings for the hook Job (mode: job). It runs the webapp image with the webapp's database
+    # settings, extraEnvVars, extraVolumes and extraVolumeMounts. Everything those refer to has to
+    # exist before the release is installed. The Job gets all of extraEnvVars, secrets included,
+    # because the migrations read some of their settings from there.
+    job:
+      # Retries after a failed run. A failed migration usually needs a look before it is retried.
+      backoffLimit: 0
+      # Stop the Job after this many seconds. Empty means no limit: stopping a migration half
+      # way can leave it recorded as failed.
+      activeDeadlineSeconds: ""
+      # ServiceAccount for the Job's pod. It has to exist before the release is installed; the
+      # webapp's own ServiceAccount does not on a first install. Empty uses the namespace default,
+      # without mounting its token.
+      serviceAccountName: ""
+      podAnnotations: {}
+      resources: {}
 
   # Health probe configuration
   livenessProbe:
@@ -200,12 +228,16 @@ webapp:
     timeoutSeconds: 10
     failureThreshold: 5
     successThreshold: 1
+  # The webapp migrates the databases before it starts serving, and waits its turn when another
+  # pod is migrating. The startup probe holds the liveness probe back for that long (30 minutes
+  # with these values), so a pod is not restarted in the middle of a migration. Raise
+  # failureThreshold if your migrations take longer, or run them as a Job (migrations.mode).
   startupProbe:
-    enabled: false
+    enabled: true
     initialDelaySeconds: 0
     periodSeconds: 10
     timeoutSeconds: 5
-    failureThreshold: 60
+    failureThreshold: 180
     successThreshold: 1
 
   clickhouse:
@@ -467,7 +499,7 @@ postgres:
     existingSecret: "" # Name of existing secret containing DATABASE_URL
     secretKeys:
       databaseUrlKey: "postgres-database-url" # Key in existing secret containing complete DATABASE_URL
-      directUrlKey: "postgres-direct-url" # Key in existing secret containing direct URL (optional)
+      directUrlKey: "postgres-direct-url" # Key in existing secret containing direct URL (optional: install and upgrade fall back to databaseUrlKey when the secret lacks it; set "" for helm template or Argo CD)
     #
     # Example: For SSL connections with custom CA (e.g., AWS RDS):
     # 1. Set connection.sslMode to "require" or "verify-full"
@@ -786,8 +818,13 @@ s3:
   # External S3 connection (when deploy: false)
   external:
     endpoint: "" # e.g., "https://s3.amazonaws.com" or "https://your-minio.com:9000"
-    accessKeyId: "" # Required when s3.deploy=false — no default. Set explicitly or use existingSecret.
-    secretAccessKey: "" # Required when s3.deploy=false — no default. Set explicitly or use existingSecret.
+    accessKeyId: "" # Required when s3.deploy=false, unless useIamCredentials is true. Set explicitly or use existingSecret.
+    secretAccessKey: "" # Required when s3.deploy=false, unless useIamCredentials is true. Set explicitly or use existingSecret.
+    bucket: "" # Bucket name. Required with useIamCredentials.
+    region: "" # e.g., "us-east-1"
+    # Set to true to use no access keys: the webapp signs requests with the AWS credential chain
+    # (EKS Pod Identity, IRSA, or the node's instance role). Needs bucket.
+    useIamCredentials: false
     #
     # Secure credential management
     existingSecret: "" # Name of existing secret containing S3 credentials
@@ -937,12 +974,17 @@ registry:
 
 # Shared persistent volumes
 persistence:
-  # This is used for the worker token file
+  # Holds the worker token file the webapp writes on first start. The token-syncer
+  # sidecar copies it into the <fullname>-worker-token Secret, which the supervisor
+  # reads, so the file does not need to outlive the pod.
+  # Disabled (default): each webapp pod gets its own emptyDir, so replicas can run on any node.
+  # Enabled: one PersistentVolumeClaim mounted by every webapp pod. With webapp.replicaCount > 1
+  # it must be ReadWriteMany (the chart refuses other access modes).
   shared:
-    enabled: true
+    enabled: false
     size: 5Mi
     accessMode: ReadWriteOnce
-    # accessMode: ReadWriteMany  # Use for cross-node deployment (requires compatible storage class)
+    # accessMode: ReadWriteMany  # Required for more than one webapp replica (needs a compatible storage class)
     storageClass: ""
     retain: true # Prevents deletion on uninstall
 

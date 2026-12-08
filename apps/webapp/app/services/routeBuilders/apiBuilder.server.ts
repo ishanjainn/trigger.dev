@@ -1,9 +1,10 @@
-import type { z } from "zod";
+import { ZodError, type z } from "zod";
 import type {
   ApiAuthenticationResultSuccess,
   AuthenticatedEnvironment,
   UserActorAuthenticatedActor,
 } from "../apiAuth.server";
+import { quarantinedSubjectRefusal } from "../quarantinedApiKey.server";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "@remix-run/server-runtime";
 import { json } from "@remix-run/server-runtime";
 import { fromZodError } from "zod-validation-error";
@@ -14,7 +15,9 @@ import { authenticateBearerWithTelemetry } from "~/services/authTelemetry.server
 import { notePersonalAccessTokenAuthentication } from "~/services/auditLogs/auditContext.server";
 import type { RbacAbility, RbacResource } from "@trigger.dev/rbac";
 import type { RbacSubject } from "@trigger.dev/plugins";
-import { isUserActorToken } from "@trigger.dev/rbac";
+import { isUserActorToken, resolveJwtSigningKey } from "@trigger.dev/rbac";
+import { generateJWT } from "@trigger.dev/core/v3";
+import { decodeJwt } from "jose";
 import {
   personalAccessTokenAuthFailureBody,
   resolveAndRecheckUserActorClaims,
@@ -36,7 +39,8 @@ import { WORKER_HEADERS } from "@trigger.dev/core/v3/runEngineWorker";
 import { ServiceValidationError } from "~/v3/services/common.server";
 import { EngineServiceValidationError } from "@internal/run-engine";
 import { bearerPublicJwtActor } from "~/services/publicJwtActor.server";
-import { publicTokenSecret } from "~/services/publicTokenSubject.server";
+import { publicTokenSecret, publicTokenSubject } from "~/services/publicTokenSubject.server";
+import { sourceApiKeyClaimFor } from "~/services/publicAccessTokenResponse.server";
 import { unroutableIdResponse } from "./unroutableId.server";
 import { keyedWaitpointBudgetResponse } from "./keyedWaitpointBudget.server";
 import { tenantContext, tenantContextFromAuthEnvironment } from "~/services/tenantContext.server";
@@ -158,6 +162,7 @@ async function authenticateRequestForApiBuilder(
     // Surface the delegation actor (PAT/UAT-exchanged JWT) so handlers can
     // attribute writes to the acting user.
     actor: bearerPublicJwtActor(publicTokenSecret(), result.environment.id, result.jwt),
+    sourceOat: result.jwt?.oat,
   };
 
   return {
@@ -167,6 +172,116 @@ async function authenticateRequestForApiBuilder(
     restrictedApiKey,
     subject: result.subject,
   };
+}
+
+/**
+ * The sealed `key` claim a token minted for this request should carry: the request's own scoped
+ * key, or the one named by the public token it authenticated with. Undefined when neither.
+ */
+export function requestSourceApiKeyClaim(
+  subject: RbacSubject | undefined,
+  request: Request
+): string | undefined {
+  const own = sourceApiKeyClaimFor(subject).key;
+  if (own || subject?.type !== "publicJWT") return own;
+  try {
+    // Already verified by authentication; only the claim is read here.
+    const bearer =
+      request.headers
+        .get("Authorization")
+        ?.replace(/^Bearer /, "")
+        .trim() ?? "";
+    const inherited = decodeJwt(bearer).key;
+    return typeof inherited === "string" ? inherited : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The token a trigger, batch or waitpoint-token response carries is signed with the root key, so
+ * a scoped key's leak wouldn't end it. When the request came from a live scoped key, or from a
+ * public token minted for one, the response token names that key too (the `key` claim), and ends
+ * with it.
+ */
+export async function withSourceApiKeyPublicToken(
+  subject: RbacSubject | undefined,
+  request: Request,
+  environment: { apiKey: string; parentEnvironment?: { apiKey: string } | null },
+  response: Response
+): Promise<Response> {
+  const token = response.headers.get("x-trigger-jwt");
+  if (token === null) return response;
+
+  const key = requestSourceApiKeyClaim(subject, request);
+  if (!key) return response;
+
+  let payload: Record<string, unknown>;
+  try {
+    payload = decodeJwt(token);
+  } catch {
+    return response;
+  }
+  const { exp, iat: _iat, ...claims } = payload;
+  const jwt = await generateJWT({
+    secretKey: resolveJwtSigningKey(environment),
+    payload: { ...claims, key },
+    expirationTime: typeof exp === "number" ? exp : "1h",
+  });
+
+  const headers = new Headers(response.headers);
+  headers.set("x-trigger-jwt", jwt);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/** How long a public token in a response lasts when its own expiry can't be read. */
+const DEFAULT_PUBLIC_TOKEN_TTL_MS = 60 * 60 * 1000;
+
+/**
+ * A quarantined key may trigger tasks, but the public token a trigger, batch or waitpoint-token
+ * response carries would let it read the run, and it could outlive the quarantine. Such a key
+ * gets a token with no scopes instead, expiring by the quarantine deadline. Dropping the header
+ * isn't enough: current SDKs then mint a token themselves, are refused, and throw after the run
+ * was created.
+ */
+export async function withQuarantinedPublicToken(
+  subject: RbacSubject | undefined,
+  environment: { id: string; apiKey: string; parentEnvironment?: { apiKey: string } | null },
+  response: Response,
+  now: Date = new Date()
+): Promise<Response> {
+  if (subject?.type !== "apiKey" || !subject.quarantineExpiresAt) return response;
+  const token = response.headers.get("x-trigger-jwt");
+  if (token === null) return response;
+
+  let expiresAtMs = now.getTime() + DEFAULT_PUBLIC_TOKEN_TTL_MS;
+  try {
+    const { exp } = decodeJwt(token);
+    if (typeof exp === "number") expiresAtMs = exp * 1000;
+  } catch {
+    // Keep the default.
+  }
+  expiresAtMs = Math.min(expiresAtMs, subject.quarantineExpiresAt.getTime());
+
+  const claims = { sub: publicTokenSubject(environment.id), pub: true, scopes: [] as string[] };
+  const jwt = await generateJWT({
+    secretKey: resolveJwtSigningKey(environment),
+    payload: claims,
+    expirationTime: Math.floor(expiresAtMs / 1000),
+  });
+
+  const headers = new Headers(response.headers);
+  headers.set("x-trigger-jwt", jwt);
+  headers.set("x-trigger-jwt-claims", JSON.stringify(claims));
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
 export function shouldRejectRestrictedKeyWithoutAuthorization(
@@ -205,6 +320,23 @@ async function rejectRestrictedKeyWithoutAuthorization({
 }
 
 type AnyZodSchema = z.ZodType;
+
+// A recursive body schema (e.g. run metadata) overflows the stack on a body nested deeper than it
+// can validate; report that as an invalid body instead of a 500.
+function safeParseBody(schema: AnyZodSchema, value: unknown) {
+  try {
+    return schema.safeParse(value);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    // No `input` on the issue: some routes return the raw issues, which would echo the body back.
+    const issue = {
+      code: "custom" as const,
+      path: [],
+      message: "Request body is too deeply nested",
+    };
+    return { success: false as const, error: new ZodError([issue]) };
+  }
+}
 
 // A multi-resource auth check has two possible directions, and route authors
 // have to pick one explicitly:
@@ -520,7 +652,9 @@ export function createLoaderApiRoute<
             request,
             json(
               {
-                error: scopeAuthorizationError(action, $authResource),
+                error:
+                  quarantinedSubjectRefusal(authResult.subject, request) ??
+                  scopeAuthorizationError(action, $authResource),
                 code: "unauthorized",
                 param: "access_token",
                 type: "authorization",
@@ -1147,7 +1281,7 @@ export function createActionPATApiRoute<
           );
         }
 
-        const body = bodySchema.safeParse(rawParsedJson);
+        const body = safeParseBody(bodySchema, rawParsedJson);
         if (!body.success) {
           return await wrapResponse(
             request,
@@ -1460,7 +1594,7 @@ export function createActionApiRoute<
           );
         }
 
-        const body = bodySchema.safeParse(rawParsedJson);
+        const body = safeParseBody(bodySchema, rawParsedJson);
         if (!body.success) {
           return await wrapResponse(
             request,
@@ -1506,7 +1640,9 @@ export function createActionApiRoute<
             request,
             json(
               {
-                error: scopeAuthorizationError(action, $resource),
+                error:
+                  quarantinedSubjectRefusal(authResult.subject, request) ??
+                  scopeAuthorizationError(action, $resource),
                 code: "unauthorized",
                 param: "access_token",
                 type: "authorization",
@@ -1547,7 +1683,20 @@ export function createActionApiRoute<
             })
           )
       );
-      return await wrapResponse(request, result, corsStrategy !== "none");
+      return await wrapResponse(
+        request,
+        await withQuarantinedPublicToken(
+          authResult.subject,
+          authenticationResult.environment,
+          await withSourceApiKeyPublicToken(
+            authResult.subject,
+            request,
+            authenticationResult.environment,
+            result
+          )
+        ),
+        corsStrategy !== "none"
+      );
     } catch (error) {
       try {
         if (error instanceof Response) {
@@ -1773,7 +1922,9 @@ export function createMultiMethodApiRoute<
             request,
             json(
               {
-                error: scopeAuthorizationError(action, $resource),
+                error:
+                  quarantinedSubjectRefusal(authResult.subject, request) ??
+                  scopeAuthorizationError(action, $resource),
                 code: "unauthorized",
                 param: "access_token",
                 type: "authorization",
@@ -1806,7 +1957,7 @@ export function createMultiMethodApiRoute<
           );
         }
 
-        const body = methodConfig.body.safeParse(rawParsedJson);
+        const body = safeParseBody(methodConfig.body, rawParsedJson);
         if (!body.success) {
           return await wrapResponse(
             request,
@@ -2177,8 +2328,12 @@ export function createActionWorkerApiRoute<
 
       let parsedBody: any = undefined;
       if (bodySchema) {
-        const body = await request.clone().json();
-        const parsed = bodySchema.safeParse(body);
+        // A body that isn't JSON fails the schema below (400) instead of throwing (500).
+        const body = await request
+          .clone()
+          .json()
+          .catch(() => undefined);
+        const parsed = safeParseBody(bodySchema, body);
         if (!parsed.success) {
           return json(
             { error: "Body Error", details: fromZodError(parsed.error).details },

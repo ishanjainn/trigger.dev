@@ -1,16 +1,23 @@
 import type { TypedResponse } from "@remix-run/server-runtime";
 import { json } from "@remix-run/server-runtime";
-import { isPendingUnitInProgress, SnapshotStateExpiredError } from "@internal/run-store";
+import { isExpiredSnapshotOfFinishedRun } from "@internal/run-engine";
+import { isPendingUnitInProgress } from "@internal/run-store";
 import { RunId, SnapshotId } from "@trigger.dev/core/v3/isomorphic";
-import type { WorkloadHeartbeatResponseBody } from "@trigger.dev/core/v3/workers";
+import {
+  WorkloadHeartbeatRequestBody,
+  type WorkloadHeartbeatResponseBody,
+} from "@trigger.dev/core/v3/workers";
 import { z } from "zod";
-import { prisma } from "~/db.server";
+import { $replica, prisma } from "~/db.server";
 import { logger } from "~/services/logger.server";
-import { devWorkerAuthorization } from "~/services/devWorkerAuthorization.server";
+import {
+  devWorkerAuthorization,
+  isDevWorkerCredential,
+} from "~/services/devWorkerAuthorization.server";
 import { createActionApiRoute } from "~/services/routeBuilders/apiBuilder.server";
 import { engine } from "~/v3/runEngine.server";
 import { runStore } from "~/v3/runStore.server";
-import { isFinalRunStatus } from "~/v3/taskStatus";
+import { refreshRunTokenOnHeartbeat } from "~/v3/services/worker/runTokenRefresh.server";
 
 const { action } = createActionApiRoute(
   {
@@ -23,7 +30,7 @@ const { action } = createActionApiRoute(
   },
   async ({
     authentication,
-    body,
+    request,
     params,
   }): Promise<TypedResponse<WorkloadHeartbeatResponseBody | { error: string }>> => {
     const { runFriendlyId, snapshotFriendlyId } = params;
@@ -41,21 +48,36 @@ const { action } = createActionApiRoute(
       if (!run) {
         throw new Response("You don't have permissions for this run", { status: 401 });
       }
+      const foundRun = run;
 
-      await engine.heartbeatRun({
+      const heartbeat = await engine.heartbeatRun({
         runId: RunId.toId(runFriendlyId),
         snapshotId: SnapshotId.toId(snapshotFriendlyId),
         organizationId: authentication.environment.organizationId,
       });
 
-      return json({ ok: true });
+      const runToken = isDevWorkerCredential(authentication)
+        ? await refreshRunTokenOnHeartbeat({
+            report: await runTokenReport(request),
+            heartbeat,
+            snapshotFriendlyId,
+            environmentId: authentication.environment.id,
+            // The dev worker is authenticated for this run's environment, which is the only placement
+            // a dev run with an execution policy has.
+            sandboxRunId: runFriendlyId,
+            findRun: async () => foundRun,
+            replica: $replica,
+          })
+        : undefined;
+
+      return json({ ok: true, ...(runToken ? { runToken } : {}) });
     } catch (error) {
       // Returned, not thrown: the route builder logs every thrown value as an error.
       if (isPendingUnitInProgress(error)) {
         return json({ error: "Snapshot read temporarily unavailable" }, { status: 503 });
       }
       // The run finished and its snapshot state has since expired: there is nothing to heartbeat.
-      if (error instanceof SnapshotStateExpiredError && run && isFinalRunStatus(run.status)) {
+      if (run && isExpiredSnapshotOfFinishedRun(error, run)) {
         return json(
           { error: "Run already finished" },
           { status: 409, headers: { "x-should-retry": "false" } }
@@ -69,5 +91,12 @@ const { action } = createActionApiRoute(
     }
   }
 );
+
+// Parsed here, not by the route builder, which rejects the empty body older CLIs may send. A
+// malformed body must not fail the heartbeat.
+async function runTokenReport(request: Request) {
+  const body = await request.json().catch(() => undefined);
+  return WorkloadHeartbeatRequestBody.safeParse(body).data?.runToken;
+}
 
 export { action };
