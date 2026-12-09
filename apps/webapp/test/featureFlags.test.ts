@@ -30,6 +30,7 @@ import {
   createRunResidencyAllowedResolver,
   createRunResidencyEnabledResolver,
   createRunResidencyHasBeenOnResolver,
+  readFlagByName,
 } from "~/v3/utils/runResidency.server";
 import { createRunResidencyGate } from "~/v3/utils/runResidencyGate.server";
 import { splitRunStoreDeps } from "~/v3/runStore.server";
@@ -152,7 +153,7 @@ describe("flags()", () => {
       data: [
         { key: FEATURE_FLAG.waitpointStoreEnabled, value: true },
         { key: "notInTheCatalogue", value: true },
-        { key: FEATURE_FLAG.realtimeBackend, value: "not-a-backend" },
+        { key: FEATURE_FLAG.snapshotStoreMode, value: "not-a-mode" },
       ],
     });
 
@@ -257,6 +258,62 @@ describe("clickhouseFeedEnabled flag", () => {
     });
   });
 });
+
+describe("activeRunStoreEnabled flag", () => {
+  // Catches: the key missing from the catalogue, a coercing schema that reads "false" as on, or a
+  // lock that keeps operators from setting it.
+  it("is in the catalogue as a strict boolean, editable as a boolean", () => {
+    expect(FEATURE_FLAG.activeRunStoreEnabled).toBe("activeRunStoreEnabled");
+    const schema = FeatureFlagCatalog[FEATURE_FLAG.activeRunStoreEnabled];
+    expect(schema.safeParse(true)).toEqual({ success: true, data: true });
+    expect(schema.safeParse(false)).toEqual({ success: true, data: false });
+    for (const value of ["true", "false", 1, 0, null]) {
+      expect(schema.safeParse(value).success).toBe(false);
+    }
+    const partial = validatePartialFeatureFlags({ activeRunStoreEnabled: true });
+    expect(partial.success).toBe(true);
+    expect(partial.data).toEqual({ activeRunStoreEnabled: true });
+    expect(getAllFlagControlTypes().activeRunStoreEnabled).toEqual({ type: "boolean" });
+    expect(GLOBAL_LOCKED_FLAGS).not.toContain(FEATURE_FLAG.activeRunStoreEnabled);
+    expect(ORG_LOCKED_FLAGS).not.toContain(FEATURE_FLAG.activeRunStoreEnabled);
+  });
+
+  // Catches: an org override stored as an unknown key, or a string "true" accepted as on.
+  it("keeps an org override only as a real boolean", () => {
+    expect(parseStoredOrgFlags({ activeRunStoreEnabled: false })).toEqual({
+      valid: { activeRunStoreEnabled: false },
+      invalid: {},
+      unknownKeys: {},
+    });
+    expect(parseStoredOrgFlags({ activeRunStoreEnabled: "true" })).toEqual({
+      valid: {},
+      invalid: { activeRunStoreEnabled: "true" },
+      unknownKeys: {},
+    });
+    expect(mergeReplacedOrgFlags({ activeRunStoreEnabled: true }, {})).toEqual({
+      success: true,
+      flags: { activeRunStoreEnabled: true },
+    });
+    expect(mergeReplacedOrgFlags({ activeRunStoreEnabled: "true" }, {})).toEqual({
+      success: false,
+      rejectedKeys: ["activeRunStoreEnabled"],
+    });
+  });
+
+  // Catches: a read that skips the override, the global value or the off default, or that takes a
+  // string override as on.
+  it("reads the override, then the global value, then off", () => {
+    const read = (flags: unknown, globals?: Record<string, unknown>) =>
+      readFlagByName(FEATURE_FLAG.activeRunStoreEnabled, flags, () => globals);
+    expect(read({})).toBe(false);
+    expect(read({ activeRunStoreEnabled: true })).toBe(true);
+    expect(read({}, { activeRunStoreEnabled: true })).toBe(true);
+    expect(read({ activeRunStoreEnabled: false }, { activeRunStoreEnabled: true })).toBe(false);
+    expect(read({ activeRunStoreEnabled: "true" })).toBe(false);
+    expect(read({ activeRunStoreEnabled: "false" }, { activeRunStoreEnabled: true })).toBe(true);
+  });
+});
+
 describe("runResidencyEnabled flag", () => {
   // Catches: a coercing schema, which reads the string "false" as on and enrols the wrong orgs.
   it("is registered as a strict boolean flag", () => {
@@ -306,8 +363,6 @@ type RuleDeps = Parameters<typeof createRunResidencyAllowedResolver>[0];
 const ENROLLED_ENV: RuleDeps["env"] = {
   RUN_ENGINE_SNAPSHOT_STORE_REDIS_URL: "redis://127.0.0.1:7101",
   RUN_ENGINE_WAITPOINT_STORE_REDIS_URL: "redis://127.0.0.1:7101",
-  REALTIME_BACKEND_NATIVE_ENABLED: "1",
-  REALTIME_BACKEND_DEFAULT: "electric",
   TRIGGER_MOLLIFIER_ENABLED: "1",
 };
 
@@ -317,7 +372,6 @@ const ENROLLED_FLAGS: Record<string, unknown> = {
   activeRunStoreEnabled: true,
   checkpointStoreEnabled: true,
   clickhouseFeedEnabled: true,
-  realtimeBackend: "native",
   mollifierEnabled: false,
 };
 
@@ -513,81 +567,9 @@ describe("createRunResidencyAllowedResolver", () => {
     ["activeRunStoreEnabled removed", {}, { activeRunStoreEnabled: undefined }],
     ["checkpointStoreEnabled removed", {}, { checkpointStoreEnabled: undefined }],
     ["clickhouseFeedEnabled removed", {}, { clickhouseFeedEnabled: undefined }],
-    ['REALTIME_BACKEND_NATIVE_ENABLED "0"', { env: { REALTIME_BACKEND_NATIVE_ENABLED: "0" } }, {}],
-    [
-      'REALTIME_BACKEND_NATIVE_ENABLED "true"',
-      { env: { REALTIME_BACKEND_NATIVE_ENABLED: "true" } },
-      {},
-    ],
-    ['realtimeBackend: "electric"', {}, { realtimeBackend: "electric" }],
-    ['realtimeBackend: "shadow"', {}, { realtimeBackend: "shadow" }],
     ["mollifierEnabled: true", {}, { mollifierEnabled: true }],
   ])("refuses with %s", async (_name, deps, flags) => {
     expect(await enrolledRule(deps).rule(enrolledFlags(flags))).toBe(false);
-  });
-
-  const realtimeChanges: [string, Parameters<typeof enrolledRule>[0], Record<string, unknown>][] = [
-    ["native disabled", { env: { REALTIME_BACKEND_NATIVE_ENABLED: "0" } }, {}],
-    ['"electric"', {}, { realtimeBackend: "electric" }],
-    ['"shadow"', {}, { realtimeBackend: "shadow" }],
-  ];
-
-  // Catches: realtimeNativeOnly read as "and" with the backend, or coerced from a string.
-  it.each(
-    realtimeChanges.flatMap(([name, deps, flags]) =>
-      (
-        [
-          [true, true],
-          [false, false],
-          ["true", false],
-        ] as const
-      ).map(
-        ([nativeOnly, expected]) =>
-          [
-            `${name}, realtimeNativeOnly ${JSON.stringify(nativeOnly)}`,
-            deps,
-            flags,
-            nativeOnly,
-            expected,
-          ] as const
-      )
-    )
-  )("realtime %s", async (_name, deps, flags, nativeOnly, expected) => {
-    const result = await enrolledRule(deps).rule(
-      enrolledFlags({ ...flags, realtimeNativeOnly: nativeOnly })
-    );
-    expect(result).toBe(expected);
-  });
-
-  // Catches: the realtime backend resolved out of the flag's order (override, global, process default).
-  it.each<
-    [string, unknown, Record<string, unknown>, RuleDeps["env"]["REALTIME_BACKEND_DEFAULT"], boolean]
-  >([
-    ['no override, global "native"', undefined, { realtimeBackend: "native" }, "electric", true],
-    ['no override, global "electric"', undefined, { realtimeBackend: "electric" }, "native", false],
-    ['no override, no global, default "native"', undefined, {}, "native", true],
-    ['no override, no global, default "electric"', undefined, {}, "electric", false],
-    [
-      'override "native", global "electric"',
-      "native",
-      { realtimeBackend: "electric" },
-      "electric",
-      true,
-    ],
-    [
-      'override "electric", global "native"',
-      "electric",
-      { realtimeBackend: "native" },
-      "native",
-      false,
-    ],
-    ['override "fast", global "native"', "fast", { realtimeBackend: "native" }, "electric", true],
-  ])("realtime backend: %s", async (_name, override, global, processDefault, expected) => {
-    const { rule } = enrolledRule({
-      env: { REALTIME_BACKEND_DEFAULT: processDefault },
-      readGlobalFlags: globals(global),
-    });
-    expect(await rule(enrolledFlags({ realtimeBackend: override }))).toBe(expected);
   });
 
   // Catches: the mollifier condition reading the global value or ignoring the process switch.

@@ -4,7 +4,12 @@ import { isReadReplicaClient } from "../readReplicaClient.js";
 import type { RedisSnapshotStore } from "../redisSnapshotStore.js";
 import type { TaskRunExecutionSnapshotStoreOptions } from "../taskRunExecutionSnapshotStore.js";
 import type { ReadClient, RunStore } from "../types.js";
-import type { ActiveRunScriptRunner } from "./scriptRunner.js";
+import type { ActiveRunUnit } from "./activeRunWrite.js";
+import type {
+  ActiveRunBeforeCommand,
+  ActiveRunScriptRunner,
+  ActiveRunStoreMetrics,
+} from "./scriptRunner.js";
 
 /** Every operation of the interface; `primaryReadClient` is the class's own getter. */
 export type RunStoreOperations = Omit<RunStore, "primaryReadClient">;
@@ -32,6 +37,12 @@ export type ActiveRunStoreContext = {
   logger: Logger;
   snapshotReader: ActiveRunSnapshotReader;
   resolveCompletedWaitpointsWithContext: TaskRunExecutionSnapshotStoreOptions["resolveCompletedWaitpointsWithContext"];
+  /** The store's readiness hook, for a direct client command that can be an operation's first. */
+  beforeCommand?: ActiveRunBeforeCommand;
+  /** Counts the writes this store refused before they applied. */
+  metrics?: ActiveRunStoreMetrics;
+  /** Set only in the context of a transaction unit's store (see `transactionUnit.ts`). */
+  unit?: ActiveRunUnit;
 };
 
 /**

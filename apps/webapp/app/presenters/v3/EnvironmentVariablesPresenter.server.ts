@@ -26,7 +26,7 @@ import type { RuntimeEnvironmentType } from "@trigger.dev/database";
 
 import { boundedIn, Prisma } from "@trigger.dev/database";
 type Result = Awaited<ReturnType<EnvironmentVariablesPresenter["call"]>>;
-import { hasAgentVault } from "~/v3/featureFlags";
+import { agentVaultEnabled } from "~/v3/sandboxTasksFlag.server";
 import { effectiveVaultPolicies } from "~/services/secretProxy/variables.server";
 import { configuredVaultPolicy } from "~/services/secretProxy/placeholder.server";
 
@@ -78,7 +78,7 @@ export class EnvironmentVariablesPresenter {
      */
     canRead?: (type: RuntimeEnvironmentType) => boolean;
     /** Whether the organization has OIDC, for the count's "Replace with OIDC" keys. */
-    isOidcEnabled?: (orgFeatureFlags: unknown) => Promise<boolean>;
+    isOidcEnabled?: () => Promise<boolean>;
   }) {
     const project = await this.#replicaClient.project.findFirst({
       select: {
@@ -155,8 +155,7 @@ export class EnvironmentVariablesPresenter {
               ),
               recentSince: new Date(Date.now() - RECENT_ATTENTION_WINDOW_MS),
               oidcKeys:
-                attentionTarget.type !== "DEVELOPMENT" &&
-                (await isOidcEnabled(project.organization.featureFlags))
+                attentionTarget.type !== "DEVELOPMENT" && (await isOidcEnabled())
                   ? OIDC_REPLACEABLE_KEYS
                   : undefined,
             })
@@ -320,7 +319,7 @@ export class EnvironmentVariablesPresenter {
 
     return {
       vaultEnabled: project.secretProxyEnabled,
-      vaultAvailable: hasAgentVault(project.organization.featureFlags),
+      vaultAvailable: agentVaultEnabled(project.organization.featureFlags),
       allowEmptyEnvironmentVariableValues: await emptyEnvironmentVariableValuesEnabled(
         project.organization.featureFlags,
         this.#prismaClient

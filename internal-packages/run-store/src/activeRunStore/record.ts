@@ -6,7 +6,11 @@
  * field for a non-finite number; a Float column `String(Number(n.toPrecision(16)))`; both are the
  * values the run-ops write keeps and reads back; a Boolean
  * column `"1"` or `"0"`; a DateTime column the milliseconds since the epoch as decimal digits, so a
- * script can compare times; a Json or String[] column `JSON.stringify(value)`. A `null` value is no
+ * script can compare times; a String[] column `JSON.stringify(value)`; a Json column
+ * `JSON.stringify(value)` with each number, at any depth, as the run-ops write stores it: an integer
+ * whose JSON text fits a signed 64-bit integer is kept as its JSON text gives it, and every other
+ * finite number is rounded to 16 significant digits, as a Float (`0.30000000000000004` is stored as
+ * `0.3`); a string that looks like a number is kept as it is. A `null` value is no
  * field: absent on create, removed with HDEL on a later write. An `undefined` value leaves the
  * column as it is, as Prisma treats `undefined` in `data`: it is in neither `set` nor `unset`. A
  * Json column given `Prisma.DbNull` or `Prisma.JsonNull` is also no field (both read back as `null`,
@@ -193,6 +197,17 @@ function storedFloat(value: number): number {
   return Number(value.toPrecision(16));
 }
 
+// The bounds, exclusive, of the integers whose JSON text fits a signed 64-bit integer: -2^63 itself
+// is written `-9223372036854776000`, which does not.
+const INT64_BOUND = 2 ** 63;
+
+// A `JSON.stringify` replacer: a Json number as the run-ops write stores it.
+function storedJsonNumber(_key: string, value: unknown): unknown {
+  if (typeof value !== "number" || !Number.isFinite(value)) return value;
+  if (Number.isInteger(value) && Math.abs(value) < INT64_BOUND) return value;
+  return storedFloat(value);
+}
+
 function valueRefusal(
   column: string,
   kind: ActiveRunColumnKind,
@@ -247,6 +262,7 @@ function encodeValue(kind: ActiveRunColumnKind, value: unknown): string {
     case "dateTime":
       return String((value as Date).getTime());
     case "json":
+      return JSON.stringify(value, storedJsonNumber);
     case "stringList":
       return JSON.stringify(value);
   }
@@ -304,10 +320,16 @@ export function encodeActiveRunRecord(values: Partial<TaskRun>): {
   return { set, unset };
 }
 
-/** Every column of a record hash: an absent field as `null`, dates as `Date`, JSON parsed. */
-export function decodeActiveRunRecord(hash: Record<string, string>): TaskRun {
+/**
+ * Every column of a record hash, or only `columns`: an absent field as `null`, dates as `Date`, JSON
+ * parsed.
+ */
+export function decodeActiveRunRecord(
+  hash: Record<string, string>,
+  columns: ReadonlyArray<keyof TaskRun> = COLUMN_NAMES
+): TaskRun {
   const row: Record<string, unknown> = {};
-  for (const column of COLUMN_NAMES) {
+  for (const column of columns) {
     const field = hash[column];
     row[column] = field === undefined ? null : decodeValue(ACTIVE_RUN_COLUMNS[column], field);
   }
@@ -674,19 +696,33 @@ const ROOT_RELATIONS: ReadonlyArray<[string, keyof TaskRun | undefined]> = [
   ["parentTaskRun", "parentTaskRunId"],
   ["rootTaskRun", "rootTaskRunId"],
   ["batch", "batchId"],
-  ["childRuns", undefined],
   ["attempts", undefined],
 ];
 
 /**
+ * The columns `projectActiveRun` and `rootRelationAnswers` read for a `select`: `id`, each requested
+ * column and the id column of each requested root relation.
+ */
+export function activeRunSelectColumns(select: object): Array<keyof TaskRun> {
+  const columns = new Set<keyof TaskRun>(["id"]);
+  for (const [key, requested] of Object.entries(select)) {
+    if (requested && columnKind(key)) columns.add(key as keyof TaskRun);
+  }
+  for (const [relation, column] of ROOT_RELATIONS) {
+    if (column !== undefined && (select as Record<string, unknown>)[relation]) columns.add(column);
+  }
+  return [...columns];
+}
+
+/**
  * The relations of a run this store answers itself, as the `hydrated` map of `projectActiveRun`:
- * an entry for each of `parentTaskRun`, `rootTaskRun`, `batch`, `childRuns` and `attempts` that the
- * projection names with a truthy value. `parentTaskRun`, `rootTaskRun` and `batch` are `null` when
- * their id column is `null`; with the id set the key is left out, so `projectActiveRun` refuses it.
- * `childRuns` is `[]` because no run of this store can have a child until spawned runs are
- * supported, which replaces this answer. `attempts` is `[]` for every run: the run-ops store holds
- * no attempt row for a run of this store. A sub-projection does not change the answer. It sends no
- * command.
+ * an entry for each of `parentTaskRun`, `rootTaskRun`, `batch` and `attempts` that the projection
+ * names with a truthy value. `parentTaskRun`, `rootTaskRun` and `batch` are `null` when their id
+ * column is `null`; with the id set the key is left out, so `projectActiveRun` refuses it (the
+ * reads and the cancel answer a parent and a root through `hydrateActiveRunRelations`). `attempts`
+ * is `[]` for every run: the run-ops store holds no attempt row for a run of this store.
+ * `childRuns` is answered by `hydrateActiveRunRelations` only, so any other write whose projection
+ * names it is refused. A sub-projection does not change the answer. It sends no command.
  */
 export function rootRelationAnswers(
   row: TaskRun,
@@ -705,39 +741,68 @@ export function rootRelationAnswers(
 }
 
 /**
- * The columns a read of several runs with a `select` reads for each row: `id`, the columns the
- * select names, the id column of each relation it names that `rootRelationAnswers` answers from,
- * and the columns `orderBy` names. Undefined with no `select`: the whole row is the answer.
+ * Throws ActiveRunStoreUnsupportedError for a key that `projectActiveRun`, given
+ * `rootRelationAnswers`, refuses on any row: a key that is not a column, `associatedWaitpoint` or
+ * a root relation named with a truthy value. A write that answers so calls it before it writes or
+ * stages, so a refused projection leaves the run unchanged. `parentTaskRun`, `rootTaskRun` and
+ * `batch` pass: they are refused only on a row with their id set, and a create with any of those
+ * ids is refused. It sends no command.
  */
-export function columnsKeptForProjection(
+export function refuseUnansweredProjection(
   args: { select?: object; include?: object },
-  orderBy: ActiveRunOrderBy | undefined
+  operation: string
+): void {
+  const answered = (key: string, requested: unknown): boolean =>
+    key === ASSOCIATED_WAITPOINT ||
+    (Boolean(requested) && ROOT_RELATIONS.some(([relation]) => relation === key));
+  if (args.select) {
+    for (const [key, requested] of Object.entries(args.select)) {
+      if (!columnKind(key) && !answered(key, requested)) {
+        throw new ActiveRunStoreUnsupportedError(operation, `select.${key}`);
+      }
+    }
+    return;
+  }
+  for (const [key, requested] of Object.entries(args.include ?? {})) {
+    if (!answered(key, requested)) {
+      throw new ActiveRunStoreUnsupportedError(operation, `include.${key}`);
+    }
+  }
+}
+
+/**
+ * The columns a read reads from each record: with a `select`, those `projectActiveRun`,
+ * `rootRelationAnswers` and the relations' reads use (`activeRunSelectColumns`), the columns
+ * `where` names and the columns `orderBy` names; with no `select`, `undefined`, the whole record,
+ * which is the answer.
+ */
+export function activeRunReadColumns(
+  projection: { select?: object; include?: object },
+  where: object,
+  orderBy?: ActiveRunOrderBy
 ): Array<keyof TaskRun> | undefined {
-  if (!args.select) return undefined;
-  const select = args.select as Record<string, unknown>;
+  if (!projection.select) return undefined;
   const clauses = orderBy === undefined ? [] : Array.isArray(orderBy) ? orderBy : [orderBy];
   return [
     ...new Set([
-      "id",
-      ...Object.keys(select),
-      ...clauses.flatMap((clause) => Object.keys(clause)),
-      ...ROOT_RELATIONS.flatMap(([relation, column]) =>
-        column === undefined || !select[relation] ? [] : [column]
+      ...activeRunSelectColumns(projection.select),
+      ...[...Object.keys(where), ...clauses.flatMap((clause) => Object.keys(clause))].filter(
+        (key): key is keyof TaskRun => COLUMN_SET.has(key)
       ),
     ]),
-  ].filter((key) => COLUMN_SET.has(key)) as Array<keyof TaskRun>;
+  ];
 }
 
 /**
  * The part of a row a read of several runs keeps until it projects: with a `select`, the columns
- * `columnsKeptForProjection` names, so the projection and the order are those of the whole row;
- * with no `select`, the whole row, which is the answer.
+ * `activeRunReadColumns` names for it and `orderBy`, so the projection and the order are those of
+ * the whole row; with no `select`, the whole row, which is the answer.
  */
 export function rowKeptForProjection(
   args: { select?: object; include?: object },
   orderBy: ActiveRunOrderBy | undefined
 ): (row: TaskRun) => TaskRun {
-  const columns = columnsKeptForProjection(args, orderBy);
+  const columns = activeRunReadColumns(args, {}, orderBy);
   if (!columns) return (row) => row;
   return (row) => {
     const kept: Partial<Record<keyof TaskRun, unknown>> = {};

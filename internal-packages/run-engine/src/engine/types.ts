@@ -28,7 +28,7 @@ import type { ControlPlaneResolver } from "./controlPlaneResolver.js";
 import type { WaitpointStoreCoordinator } from "./waitpointCoordinator/storeCoordinator.js";
 import type { WaitpointSystemOptions } from "./systems/waitpointSystem.js";
 import type { FairQueueSelectionStrategyOptions } from "../run-queue/fairQueueSelectionStrategy.js";
-import type { RunQueueMetricsEmitter } from "../run-queue/index.js";
+import type { MasterQueueCooloffRead, RunQueueMetricsEmitter } from "../run-queue/index.js";
 import type { MinimalAuthenticatedEnvironment } from "../shared/index.js";
 import type { LockRetryConfig } from "./locking.js";
 import type { workerCatalog } from "./workerCatalog.js";
@@ -137,6 +137,11 @@ export type RunEngineOptions = {
     masterQueueConsumersIntervalFallbackMs?: number;
     masterQueueCooloffPeriodMs?: number;
     masterQueueCooloffCountThreshold?: number;
+    /**
+     * Read once per sweep, so the cooloff can change at runtime: a number overrides the threshold
+     * or period above, undefined uses the configured value.
+     */
+    masterQueueCooloffOverrides?: MasterQueueCooloffRead;
     masterQueueConsumerDequeueCount?: number;
     workerOptions?: WorkerConcurrencyOptions;
     retryOptions?: RetryOptions;
@@ -202,6 +207,12 @@ export type RunEngineOptions = {
       strandedRunMinAgeMs?: number;
       /** ...and only after it is still stranded this long after the sweeper first saw it. Default 2 min. */
       strandedRunConfirmMs?: number;
+      /**
+       * A stranded run whose QUEUED snapshot is older than this is failed instead of requeued, so a
+       * long-forgotten run doesn't start with an old payload. A run past its TTL is expired first,
+       * whatever its age. Default 30 days.
+       */
+      strandedRunMaxAgeMs?: number;
       /**
        * Most stranded-run checks per sweep (each is a snapshot read plus a worker-queue scan). When a
        * sweep has more candidates, each is checked with probability budget / candidates, so the

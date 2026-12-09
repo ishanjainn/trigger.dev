@@ -10,6 +10,7 @@ import { renderToPipeableStream } from "react-dom/server";
 import { PassThrough } from "stream";
 import { initMollifierDrainerWorker } from "~/v3/mollifierDrainerWorker.server";
 import { initSnapshotRecoveryWorker } from "~/v3/snapshotRecoveryWorker.server";
+import { initActiveRunRepairWorker } from "~/v3/activeRunRepairWorker.server";
 import { initMollifierStaleSweepWorker } from "~/v3/mollifierStaleSweepWorker.server";
 import { initBillingLimitWorker } from "~/v3/billingLimitWorker.server";
 import { initAlertEngineWorker } from "~/v3/alertEngineWorker.server";
@@ -333,6 +334,7 @@ export const handleError = wrapHandleErrorWithSentry((error, { request }) => {
 
 initMollifierDrainerWorker();
 initSnapshotRecoveryWorker();
+initActiveRunRepairWorker();
 initMollifierStaleSweepWorker();
 initBillingLimitWorker();
 initAlertEngineWorker();
@@ -401,7 +403,6 @@ singleton("AssertRunOpsSplitSentinel", () => {
 singleton("RunEngineEventBusHandlers", registerRunEngineEventBusHandlers);
 singleton("SetupBatchQueueCallbacks", setupBatchQueueCallbacks);
 // Attach the realtime run-changed publish delegations to the engine event bus.
-// No-ops (registers nothing) unless REALTIME_BACKEND_NATIVE_ENABLED=1.
 singleton("RunChangeNotifierHandlers", registerRunChangeNotifierHandlers);
 
 // Wrapped in singleton() so Remix's dev-mode CJS reloads don't append

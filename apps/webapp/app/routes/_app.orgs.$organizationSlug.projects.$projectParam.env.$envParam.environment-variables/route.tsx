@@ -5,7 +5,7 @@ import {
   VaultDomains,
   VaultValueDialog,
 } from "./SecretProxy";
-import { hasAgentVault } from "~/v3/featureFlags";
+import { agentVaultEnabled } from "~/v3/sandboxTasksFlag.server";
 import {
   canDisableProjectVault,
   projectHasVaultValues,
@@ -378,7 +378,7 @@ export const action = dashboardAction(
     const formData = await request.formData();
     if (formData.get("action") === "enable-vault") {
       if (
-        !hasAgentVault(project.organization.featureFlags) ||
+        !agentVaultEnabled(project.organization.featureFlags) ||
         !ability.can("manage", { type: "project" })
       ) {
         throw new Response("Forbidden", { status: 403 });
@@ -1106,6 +1106,7 @@ function EnvironmentVariablesListPage({
           accessory={
             loaderData.canEnableVault || loaderData.vaultEnabled ? (
               <SimpleTooltip
+                delayDuration={0}
                 button={
                   <QuestionMarkIcon className="size-4 text-text-dimmed transition hover:text-text-bright" />
                 }
@@ -1333,6 +1334,7 @@ function EnvironmentVariablesListPage({
                           className={vercelIntegration?.enabled ? "w-[13%]" : "w-[15%]"}
                         >
                           <SimpleTooltip
+                            delayDuration={0}
                             button={
                               <span className="flex items-center gap-1">
                                 Environment
@@ -1346,6 +1348,7 @@ function EnvironmentVariablesListPage({
                         {vercelIntegration?.enabled && (
                           <TableHeaderCell className="w-[8%]">
                             <SimpleTooltip
+                              delayDuration={0}
                               button={
                                 <span className="flex items-center gap-1">
                                   Sync

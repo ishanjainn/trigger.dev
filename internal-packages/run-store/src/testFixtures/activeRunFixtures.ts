@@ -2,10 +2,18 @@ import { generateRunOpsIdV2 } from "@trigger.dev/core/v3/isomorphic";
 import type { TaskRun } from "@trigger.dev/database";
 import { MEMORYDB_SHARD_KEY } from "../runOpsStore.js";
 import type {
+  CompletionSnapshotInput,
   CreateExecutionSnapshotInput,
+  CreateFailedRunData,
+  CreateFailedRunInput,
   CreateRunData,
   CreateRunInput,
   CreateRunSnapshotInput,
+  ExpireSnapshotInput,
+  LockRunData,
+  LockSnapshotInput,
+  RescheduleSnapshotInput,
+  RunStore,
 } from "../types.js";
 
 const INT_MAX = 2_147_483_647;
@@ -207,9 +215,9 @@ export function generation3RunId(): string {
 /**
  * A create input in the shape the run-ops store tests build, with the public id `run_<runId>`,
  * synthetic organisation, project and environment ids, and every field the active run store's
- * create serves set to a value other than its create default. It leaves out the fields of the
- * groups that store refuses at create: parent and child, batch membership, idempotency keys, delay
- * and debounce.
+ * create serves set to a value other than its create default. It leaves out the idempotency keys,
+ * delay and debounce, and the parent, root and batch: the store accepts each at create, and a test
+ * that needs one sets it.
  */
 export function buildActiveRunCreateInput(
   runId: string,
@@ -295,6 +303,76 @@ export function buildActiveRunCreateInput(
 }
 
 /**
+ * A delayed run's create input, as `RunEngine.trigger` builds it: status `DELAYED`, the delay and the
+ * queue timestamp at `delayUntil`, and the `DELAYED` birth entry.
+ */
+export function buildActiveRunDelayedInput(runId: string, delayUntil: Date): CreateRunInput {
+  return buildActiveRunCreateInput(runId, {
+    data: { status: "DELAYED", delayUntil, queueTimestamp: delayUntil },
+    snapshot: { executionStatus: "DELAYED", description: "Run is delayed", runStatus: "DELAYED" },
+  });
+}
+
+/**
+ * The snapshot `DelayedRunSystem.rescheduleDelayedRun` passes to `rescheduleRun`, in the tenant of
+ * the run `buildActiveRunCreateInput` creates (the record's organisation, not the create
+ * snapshot's), with `extra` spread over it.
+ */
+export function buildActiveRunRescheduleSnapshot(
+  runId: string,
+  extra: Partial<RescheduleSnapshotInput> = {}
+): RescheduleSnapshotInput {
+  return {
+    environmentId: `env_${runId}`,
+    environmentType: "PRODUCTION",
+    projectId: `proj_${runId}`,
+    organizationId: `org_${runId}`,
+    ...extra,
+  };
+}
+
+/**
+ * A born-final create's input (`createFailedRun`), built as the run engine's `createFailedTaskRun`
+ * builds its data, in the tenant of `buildActiveRunCreateInput`: a `STRING_ERROR`, a fixed
+ * `completedAt`, and a span and trace id of the run's own. No parent, batch or associated waitpoint.
+ */
+export function buildActiveRunFailedInput(
+  runId: string,
+  overrides: {
+    data?: Partial<CreateFailedRunData>;
+    associatedWaitpoint?: CreateFailedRunInput["associatedWaitpoint"];
+  } = {}
+): CreateFailedRunInput {
+  const { data, ...input } = overrides;
+  return {
+    data: {
+      id: runId,
+      engine: "V2",
+      status: "SYSTEM_FAILURE",
+      friendlyId: `run_${runId}`,
+      runtimeEnvironmentId: `env_${runId}`,
+      environmentType: "PRODUCTION",
+      organizationId: `org_${runId}`,
+      projectId: `proj_${runId}`,
+      taskIdentifier: "failed-task",
+      payload: '{"failed":true}',
+      payloadType: "application/json",
+      context: {},
+      traceContext: { traceparent: "00-failed-01" },
+      traceId: `trace_${runId}`,
+      spanId: `span_${runId}`,
+      queue: "task/failed-task",
+      isTest: false,
+      completedAt: new Date("2026-03-01T10:00:09.001Z"),
+      error: { type: "STRING_ERROR", raw: "failed before it could start" },
+      depth: 0,
+      ...data,
+    },
+    ...input,
+  };
+}
+
+/**
  * A transition's input for the run `buildActiveRunCreateInput` creates, with the run's organisation
  * and synthetic environment, project, worker and runner ids. The caller sets the snapshot's id and
  * time, so neither is minted.
@@ -317,5 +395,117 @@ export function buildActiveRunSnapshotInput(
     workerId: `worker_${runId}`,
     runnerId: `runner_${runId}`,
     ...overrides,
+  };
+}
+
+/**
+ * A lock's input for the run `buildActiveRunCreateInput` creates: every lock column a value other
+ * than the create's, and the snapshot in the run's organisation, with no completed waitpoints. The
+ * caller sets the snapshot's id, time and previous snapshot.
+ */
+export function buildActiveRunLockInput(
+  runId: string,
+  overrides: {
+    snapshot: {
+      id: string;
+      createdAt: Date;
+      previousSnapshotId: string;
+    } & Partial<LockSnapshotInput>;
+  } & Partial<Omit<LockRunData, "snapshot">>
+): LockRunData {
+  const { snapshot, ...lock } = overrides;
+  return {
+    lockedAt: new Date("2026-03-01T10:00:01.001Z"),
+    lockedById: `task_${runId}`,
+    lockedToVersionId: "worker_version_lock",
+    lockedQueueId: `queue_lock_${runId}`,
+    lockedRetryConfig: { maxAttempts: 4 },
+    startedAt: new Date("2026-03-01T10:00:01.002Z"),
+    baseCostInCents: 0.5,
+    machinePreset: "medium-1x",
+    taskVersion: "20260301.2",
+    sdkVersion: "4.6.0",
+    cliVersion: "4.6.1",
+    maxDurationInSeconds: 1_800,
+    maxAttempts: 4,
+    ...lock,
+    snapshot: {
+      environmentId: `env_${runId}`,
+      environmentType: "PRODUCTION",
+      projectId: `proj_${runId}`,
+      organizationId: `org_${runId}`,
+      completedWaitpointIds: [],
+      completedWaitpointOrder: [],
+      workerId: `worker_${runId}`,
+      runnerId: `runner_${runId}`,
+      ...snapshot,
+    },
+  };
+}
+
+type ActiveRunCompletionData = Parameters<RunStore["completeAttemptSuccess"]>[1];
+
+/**
+ * A completion's input (the `data` of `completeAttemptSuccess`) for the run
+ * `buildActiveRunCreateInput` creates: the final snapshot in the run's organisation, with synthetic
+ * environment, project, worker and runner ids. The caller sets the snapshot's id and time, so
+ * neither is minted.
+ */
+export function buildActiveRunCompletionInput(
+  runId: string,
+  overrides: {
+    snapshot: { id: string; createdAt: Date } & Partial<CompletionSnapshotInput>;
+  } & Partial<Omit<ActiveRunCompletionData, "snapshot">>
+): ActiveRunCompletionData {
+  const { snapshot, ...completion } = overrides;
+  return {
+    completedAt: new Date("2026-03-01T10:00:05.001Z"),
+    output: '{"done":true}',
+    outputType: "application/json",
+    usageDurationMs: 1_234,
+    costInCents: 0.75,
+    ...completion,
+    snapshot: {
+      executionStatus: "FINISHED",
+      description: "Task completed successfully",
+      runStatus: "COMPLETED_SUCCESSFULLY",
+      attemptNumber: 1,
+      environmentId: `env_${runId}`,
+      environmentType: "PRODUCTION",
+      projectId: `proj_${runId}`,
+      organizationId: `org_${runId}`,
+      workerId: `worker_${runId}`,
+      runnerId: `runner_${runId}`,
+      ...snapshot,
+    },
+  };
+}
+
+type ActiveRunExpireData = Parameters<RunStore["expireRun"]>[1];
+
+/**
+ * An expiry's input (the `data` of `expireRun`, and with a `statusReason` of `expireParkedRun`) for
+ * the run `buildActiveRunCreateInput` creates, as `TtlSystem.expireRun` passes it: fixed times and
+ * the `FINISHED` snapshot in the run's tenant. The caller's snapshot id and time are spread over it.
+ */
+export function buildActiveRunExpireInput(
+  runId: string,
+  snapshot: Partial<ExpireSnapshotInput> = {}
+): ActiveRunExpireData {
+  return {
+    error: { type: "STRING_ERROR", raw: "Run expired because the TTL (1s) was reached" },
+    completedAt: new Date("2026-03-01T10:00:06.001Z"),
+    expiredAt: new Date("2026-03-01T10:00:06.002Z"),
+    snapshot: {
+      engine: "V2",
+      executionStatus: "FINISHED",
+      description: "Run was expired because the TTL was reached",
+      runStatus: "EXPIRED",
+      environmentId: `env_${runId}`,
+      environmentType: "PRODUCTION",
+      projectId: `proj_${runId}`,
+      organizationId: `org_${runId}`,
+      ...snapshot,
+    },
   };
 }

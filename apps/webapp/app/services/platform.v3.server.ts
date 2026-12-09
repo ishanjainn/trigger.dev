@@ -55,6 +55,7 @@ import {
   readAuditLogVisibility,
 } from "./auditLogs/auditLogVisibility.server";
 import { $replica } from "~/db.server";
+import { UnpaidInvoicesResultSchema, type UnpaidInvoice } from "~/utils/unpaidInvoices";
 import {
   enqueueGithubBuildWithClient,
   type EnqueueGithubBuildOptions,
@@ -100,78 +101,6 @@ function recordPlatformFailure(fn: string, kind: "caught" | "no_success") {
   platformClientFailuresCounter.add(1, { function: fn, kind });
 }
 
-export type ValidatedPromoCode = {
-  valid: boolean;
-  amountInCents?: number;
-  expiresAt?: string | null;
-};
-
-/**
- * Validate a promo code (no org context). Returns `undefined` when billing
- * isn't configured or the call fails, so callers fall back to treating the
- * code as not-yet-validated rather than crashing the page.
- */
-export async function validatePromoCode(code: string): Promise<ValidatedPromoCode | undefined> {
-  if (!client) {
-    return undefined;
-  }
-
-  const [error, result] = await tryCatch(client.validatePromoCode(code));
-  if (error) {
-    recordPlatformFailure("validatePromoCode", "caught");
-    logger.error("validatePromoCode threw", { error });
-    return undefined;
-  }
-  if (!result.success) {
-    recordPlatformFailure("validatePromoCode", "no_success");
-    return undefined;
-  }
-
-  return {
-    valid: result.valid,
-    amountInCents: result.amountInCents,
-    expiresAt: result.expiresAt,
-  };
-}
-
-export type AppliedPromoCode = {
-  applied: boolean;
-  amountInCents?: number;
-  reason?: string;
-};
-
-/**
- * Apply a promo code to a newly created org. Returns `undefined` when billing
- * isn't configured or the call fails — callers treat that as "not applied" and
- * must never block org creation on it.
- */
-export async function applyPromoCode(
-  orgId: string,
-  userId: string,
-  code: string
-): Promise<AppliedPromoCode | undefined> {
-  if (!client) {
-    return undefined;
-  }
-
-  const [error, result] = await tryCatch(client.applyPromoCode(orgId, { code, userId }));
-  if (error) {
-    recordPlatformFailure("applyPromoCode", "caught");
-    logger.error("applyPromoCode threw", { error });
-    return undefined;
-  }
-  if (!result.success) {
-    recordPlatformFailure("applyPromoCode", "no_success");
-    return undefined;
-  }
-
-  return {
-    applied: result.applied,
-    amountInCents: result.amountInCents,
-    reason: result.reason,
-  };
-}
-
 function initializePlatformCache() {
   const ctx = new DefaultStatefulContext();
   const memory = createLRUMemoryStore(1000);
@@ -213,6 +142,11 @@ function initializePlatformCache() {
       stores: [memory, redisCacheStore],
       fresh: 60_000,
       stale: 120_000,
+    }),
+    unpaidInvoices: new Namespace<UnpaidInvoice[]>(ctx, {
+      stores: [memory, redisCacheStore],
+      fresh: 30_000,
+      stale: 60_000,
     }),
     ssoEntitlement: new Namespace<boolean>(ctx, {
       stores: [memory, redisCacheStore],
@@ -461,7 +395,10 @@ export function getSelfServePurchaseBlockReason(
     return "plan_unavailable";
   }
 
-  if (currentPlan.v3Subscription?.showSelfServe === false) {
+  if (
+    currentPlan.v3Subscription?.showSelfServe === false ||
+    currentPlan.v3Subscription?.canManageAddOns === false
+  ) {
     return "managed_billing";
   }
 
@@ -695,6 +632,32 @@ export async function getCardVerification(
     verified: response.verified,
     verifiedAt: response.verifiedAt,
   };
+}
+
+/** Invoices whose payment failed and that are still open. Empty on any error: no banner is shown. */
+export async function getUnpaidInvoices(organizationId: string): Promise<UnpaidInvoice[]> {
+  if (!client) return [];
+
+  const result = await platformCache.unpaidInvoices.swr(organizationId, async () => {
+    const [error, response] = await tryCatch(
+      client.fetch(
+        `/api/v1/orgs/${organizationId}/unpaid-invoices`,
+        asPlatformSchema(UnpaidInvoicesResultSchema)
+      )
+    );
+    if (error) {
+      recordPlatformFailure("getUnpaidInvoices", "caught");
+      logger.error("getUnpaidInvoices threw", { organizationId, error });
+      return undefined;
+    }
+    if (!response.success) {
+      recordPlatformFailure("getUnpaidInvoices", "no_success");
+      return undefined;
+    }
+    return response.invoices;
+  });
+
+  return result.val ?? [];
 }
 
 /** Opens the Stripe page where a Free org saves a card; Stripe checks it with the bank. */

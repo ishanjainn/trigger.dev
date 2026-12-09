@@ -130,7 +130,7 @@
               },
               {
                 "group": "API keys",
-                "pages": ["apikeys", "apikeys/custom-access"]
+                "pages": ["apikeys", "apikeys/custom-access", "apikeys/leaked-keys"]
               },
               {
                 "group": "OIDC",
@@ -178,6 +178,7 @@
               "concurrency",
               "versioning",
               "machines",
+              "named-machines",
               "idempotency",
               "runs/max-duration",
               "runs/heartbeats",

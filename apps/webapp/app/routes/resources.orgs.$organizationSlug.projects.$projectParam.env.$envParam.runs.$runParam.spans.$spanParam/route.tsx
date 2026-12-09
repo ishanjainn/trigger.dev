@@ -106,6 +106,7 @@ import { isExplainedExpiry, type RunWaitingView } from "~/presenters/v3/runWaiti
 import { NotStartedCard, NotStartedStatus } from "~/components/runs/v3/NotStarted";
 import { type StartedSession } from "~/presenters/v3/startedSession.server";
 import { findProjectWithOrgFlagsBySlug } from "~/models/project.server";
+import { organizationContext } from "~/services/organizationContext.server";
 import { logger } from "~/services/logger.server";
 import { rbac } from "~/services/rbac.server";
 import { hasAdminDisplayAccess, requireUser } from "~/services/session.server";
@@ -147,6 +148,10 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
 
   const project = await findProjectWithOrgFlagsBySlug(organizationSlug, projectParam, userId);
   if (!project) throw new Response("Project not found", { status: 404 });
+  organizationContext.enrich({
+    organizationId: project.organizationId,
+    featureFlags: project.organization.featureFlags,
+  });
 
   const auth = await rbac.authenticateSession(request, {
     userId,
@@ -879,6 +884,7 @@ function RunBody({
                       <span className="flex items-center gap-1">
                         Idempotency
                         <InfoIconTooltip
+                          disableHoverableContent={false}
                           content={
                             <div className="flex max-w-xs flex-col gap-3 p-1 pb-2">
                               <div>
@@ -1247,7 +1253,10 @@ function RunBody({
                   <Property.Label>
                     <span className="flex items-center gap-1">
                       Machine
-                      <InfoIconTooltip content={<MachineTooltipInfo />} />
+                      <InfoIconTooltip
+                        content={<MachineTooltipInfo />}
+                        disableHoverableContent={false}
+                      />
                     </span>
                   </Property.Label>
                   <Property.Value className="-ml-0.5">

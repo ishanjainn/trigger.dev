@@ -2,6 +2,7 @@ import {
   ArrowTopRightOnSquareIcon,
   ClipboardDocumentIcon,
   ExclamationTriangleIcon,
+  GiftIcon,
 } from "@heroicons/react/24/outline";
 import { CheckIcon, EllipsisHorizontalIcon } from "@heroicons/react/20/solid";
 import {
@@ -69,6 +70,7 @@ import { useHasAdminAccess, useIsViewingAsUser } from "~/hooks/useUser";
 import { type UserWithDashboardPreferences } from "~/models/user.server";
 import {
   useCurrentPlan,
+  useIsUsingCouponsPlugin,
   useIsUsingRbacPlugin,
   useIsUsingSsoPlugin,
 } from "~/routes/_app.orgs.$organizationSlug/route";
@@ -90,6 +92,7 @@ import {
   organizationSsoPath,
   organizationTeamPath,
   organizationVercelIntegrationPath,
+  organizationRedeemCodePath,
   v3BillingLimitsPath,
   sideMenuPreferencesPath,
   v3BillingPath,
@@ -360,7 +363,7 @@ export function SideMenu({
   const isFreeUser = currentPlan?.v3Subscription?.isPaying === false;
   const isAdmin = useHasAdminAccess();
   const isViewingAsUser = useIsViewingAsUser();
-  const { isManagedCloud, alertsConfigured } = useFeatures();
+  const { isManagedCloud, alertsConfigured, webhooksEnabled, logsAvailable } = useFeatures();
   const featureFlags = useFeatureFlags();
   const incidentStatus = useIncidentStatus();
   const isV3Project = project.engine === "V1";
@@ -766,6 +769,7 @@ export function SideMenu({
     alertsConfigured,
     featureFlags,
     isManagedCloud,
+    logsAvailable,
     dashboards: {
       action: (
         <CreateDashboardButton
@@ -979,10 +983,7 @@ export function SideMenu({
                 isCollapsed={isCollapsed}
                 yieldActiveToFavorite
               />
-              {(isManagedCloud ||
-                user.admin ||
-                user.isImpersonating ||
-                featureFlags.hasWebhooksAccess) && (
+              {webhooksEnabled && (
                 <SideMenuItem
                   name="Webhooks"
                   icon={WebhookIcon}
@@ -1298,6 +1299,7 @@ function SideMenuMoreItem({
         side="right"
         sideOffset={8}
         hidden={!isCollapsed}
+        delayDuration={0}
         asChild
         tabbable
         disableHoverableContent
@@ -1420,6 +1422,7 @@ function V3DeprecationPanel({
             content="v3 is now deprecated"
             side="right"
             sideOffset={8}
+            delayDuration={0}
             disableHoverableContent
             asChild
           />
@@ -1480,10 +1483,10 @@ function OrgSelector({
   const currentPlan = useCurrentPlan();
   const [isOrgMenuOpen, setOrgMenuOpen] = useState(false);
   const navigation = useNavigation();
-  const { isManagedCloud } = useFeatures();
-  const featureFlags = useFeatureFlags();
+  const { isManagedCloud, hasPrivateConnections } = useFeatures();
   const showSelfServe = useShowSelfServe();
   const isUsingRbacPlugin = useIsUsingRbacPlugin();
+  const isUsingCouponsPlugin = useIsUsingCouponsPlugin();
   const isUsingSsoPlugin = useIsUsingSsoPlugin();
 
   const isPaying = currentPlan?.v3Subscription?.isPaying === true;
@@ -1528,6 +1531,7 @@ function OrgSelector({
         side="right"
         sideOffset={8}
         hidden={!isCollapsed}
+        delayDuration={0}
         buttonClassName="h-8!"
         asChild
         tabbable
@@ -1581,6 +1585,15 @@ function OrgSelector({
               className={SIDE_MENU_POPOVER_ITEM_LABEL}
             />
           )}
+          {isUsingCouponsPlugin && (
+            <PopoverMenuItem
+              to={organizationRedeemCodePath(organization)}
+              title="Redeem a code"
+              icon={GiftIcon}
+              leadingIconClassName={SIDE_MENU_POPOVER_ITEM_ICON}
+              className={SIDE_MENU_POPOVER_ITEM_LABEL}
+            />
+          )}
           <PopoverMenuItem
             to={organizationTeamPath(organization)}
             title="Team"
@@ -1588,7 +1601,7 @@ function OrgSelector({
             leadingIconClassName={SIDE_MENU_POPOVER_ITEM_ICON}
             className={SIDE_MENU_POPOVER_ITEM_LABEL}
           />
-          {featureFlags.hasPrivateConnections && (
+          {hasPrivateConnections && (
             <PopoverMenuItem
               to={v3PrivateConnectionsPath(organization)}
               title="Private connections"
@@ -1915,6 +1928,7 @@ function ProjectSelector({
         side="right"
         sideOffset={8}
         hidden={!isCollapsed}
+        delayDuration={0}
         buttonClassName="h-8!"
         asChild
         tabbable
@@ -2265,7 +2279,6 @@ function ResizeHandle({
   return (
     <TooltipProvider disableHoverableContent>
       <Tooltip
-        delayDuration={500}
         open={isTooltipOpen && !isDragging}
         onOpenChange={(open) => setTooltipOpen(open && !isDragging)}
       >

@@ -532,9 +532,9 @@ const MISSING_ARGS: Array<{
 }> = [
   {
     tool: "query",
-    args: { ...project, query: "SELECT 1", scope: "organization" },
+    args: { ...project, query: "SELECT 1", scope: "project" },
     scope: "read:query",
-    names: ["scoped to one environment"],
+    names: ['scope: Invalid input: expected "environment"'],
   },
   { tool: "search_docs", args: {}, scope: "read:query", names: ["Invalid arguments"] },
   {
@@ -688,7 +688,7 @@ const MISSING_ARGS: Array<{
     tool: "get_task_webhook",
     args: { ...project, taskId: "orders" },
     scope: "read:webhooks",
-    names: ["not available"],
+    names: ["not enabled on this server"],
   },
   {
     tool: "batch_trigger_tasks",

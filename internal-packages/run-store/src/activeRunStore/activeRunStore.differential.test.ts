@@ -39,16 +39,22 @@ import {
   startLocalRedisCluster,
   type LocalRedisCluster,
 } from "@internal/testcontainers";
-import { Prisma } from "@trigger.dev/database";
+import { Prisma, type TaskRunStatus } from "@trigger.dev/database";
 import { afterAll, beforeAll, describe, expect } from "vitest";
 import { PostgresRunStore } from "../PostgresRunStore.js";
 import {
+  buildActiveRunCompletionInput,
   buildActiveRunCreateInput,
+  buildActiveRunDelayedInput,
+  buildActiveRunExpireInput,
+  buildActiveRunFailedInput,
+  buildActiveRunLockInput,
+  buildActiveRunRescheduleSnapshot,
   buildActiveRunSnapshotInput,
   generation3RunId,
   minimalCreateRunData,
 } from "../testFixtures/activeRunFixtures.js";
-import type { CreateRunData, RunStore } from "../types.js";
+import type { CreateRunData, LockRunData, RunStore } from "../types.js";
 import { ActiveRunStore } from "./activeRunStore.js";
 import { ActiveRunStoreUnsupportedError } from "./errors.js";
 
@@ -488,9 +494,10 @@ function snapshotOutcome(snapshot: unknown, { write = false } = {}): unknown {
 // Snapshot times far from the test's clock.
 const snapshotAt = (seconds: number) => new Date(Date.UTC(2026, 2, 1, 12, 0, seconds));
 
-const createdWithBirth = (store: RunStore, runId: string) =>
+const createdWithBirth = (store: RunStore, runId: string, data: Partial<CreateRunData> = {}) =>
   store.createRun(
     buildActiveRunCreateInput(runId, {
+      data,
       snapshot: { id: `birth_${runId}`, createdAt: snapshotAt(0) },
     })
   );
@@ -604,6 +611,681 @@ async function threeBlocked(store: RunStore, runId: string) {
 }
 
 const UNMATCHED_EDGE_ID = "00000000-0000-4000-8000-000000000000";
+
+function queueCase(
+  name: string,
+  run: DifferentialCase["run"],
+  options: Pick<DifferentialCase, "throws"> = {}
+): DifferentialCase {
+  return { name, group: "Queue and dequeue", run, ...options };
+}
+
+function unitCase(
+  name: string,
+  run: DifferentialCase["run"],
+  options: Pick<DifferentialCase, "throws"> = {}
+): DifferentialCase {
+  return { name, group: "Transaction unit", run, ...options };
+}
+
+// The lock after the birth.
+const lockInput = (runId: string, extra: Partial<Omit<LockRunData, "snapshot">> = {}) =>
+  buildActiveRunLockInput(runId, {
+    snapshot: {
+      id: `lock_${runId}`,
+      createdAt: snapshotAt(1),
+      previousSnapshotId: `birth_${runId}`,
+    },
+    ...extra,
+  });
+
+const MOVED = { select: { id: true, status: true }, workerQueue: "worker-queue-moved" };
+
+function attemptCase(
+  name: string,
+  run: DifferentialCase["run"],
+  options: Pick<DifferentialCase, "throws"> = {}
+): DifferentialCase {
+  return { name, group: "Attempts", run, ...options };
+}
+
+function statusCase(
+  name: string,
+  run: DifferentialCase["run"],
+  options: Pick<DifferentialCase, "throws"> = {}
+): DifferentialCase {
+  return { name, group: "Status changes", run, ...options };
+}
+
+function markerCase(
+  name: string,
+  run: DifferentialCase["run"],
+  options: Pick<DifferentialCase, "throws"> = {}
+): DifferentialCase {
+  return { name, group: "Waiting and resuming", run, ...options };
+}
+
+function changeCase(
+  name: string,
+  run: DifferentialCase["run"],
+  options: Pick<DifferentialCase, "throws"> = {}
+): DifferentialCase {
+  return { name, group: "Metadata, tags and streams", run, ...options };
+}
+
+function membershipCase(
+  name: string,
+  run: DifferentialCase["run"],
+  options: Pick<DifferentialCase, "throws"> = {}
+): DifferentialCase {
+  return { name, group: "Cancellation", run, ...options };
+}
+
+function bornFinalCase(name: string, run: DifferentialCase["run"]): DifferentialCase {
+  return { name, group: "Create", run };
+}
+
+// `UpdateMetadataService`'s write: a metadata set with the caller's `updatedAt`.
+const metadataSet = (metadata: string | null = '{"a":1}') => ({
+  metadata,
+  ...(metadata !== null && { metadataType: "application/json" }),
+  metadataVersion: { increment: 1 },
+  updatedAt: snapshotAt(9),
+});
+
+const METADATA_READ = { select: { ...UPDATE_METADATA_SELECT, updatedAt: true } };
+
+const versionOf = async (store: RunStore, runId: string) =>
+  (await store.findRun({ id: runId }, { select: { metadataVersion: true } }))!.metadataVersion;
+
+// Created, locked and completed.
+async function completedRun(store: RunStore, runId: string, data: Partial<CreateRunData> = {}) {
+  await lockedAfterBirth(store, runId, data);
+  await store.completeAttemptSuccess(runId, completionInput(runId), { select: { id: true } });
+}
+
+const listRead = (store: RunStore, runId: string) =>
+  store.findRun(
+    { id: runId },
+    { select: { runTags: true, realtimeStreams: true, bulkActionGroupIds: true, updatedAt: true } }
+  );
+
+// Each of the four writes, as a write of the run's own tenant.
+const CHANGE_WRITES: Array<[string, (store: RunStore, runId: string) => Promise<unknown>]> = [
+  ["updateMetadata", (store, runId) => store.updateMetadata(runId, metadataSet(), {})],
+  [
+    "updateMetadata with the version",
+    // The create default, which no other write of the row changes.
+    (store, runId) => store.updateMetadata(runId, metadataSet(), { expectedMetadataVersion: 1 }),
+  ],
+  [
+    "pushTags",
+    (store, runId) => store.pushTags(runId, ["t1"], { runtimeEnvironmentId: `env_${runId}` }),
+  ],
+  ["pushRealtimeStream", (store, runId) => store.pushRealtimeStream(runId, "stream-1")],
+  [
+    "recordBulkActionMembership",
+    (store, runId) => store.recordBulkActionMembership(runId, "bulk_1"),
+  ],
+];
+
+// Json numbers the counterpart rounds (17 significant digits) at three depths.
+const JSON_NUMBERS = {
+  ratio: 0.30000000000000004,
+  list: [1.0000000000000002, { deep: 123456789.12345679 }],
+};
+
+// The largest finite numbers, at two depths. The counterpart reads back `null` for each, and does
+// not refuse the write.
+const JSON_NUMBER_EXTREMES = {
+  max: Number.MAX_VALUE,
+  list: [{ min: -Number.MAX_VALUE }],
+};
+
+// The engine's projections of these writes, copied from each call.
+const START_ATTEMPT_SELECT = {
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+  executedAt: true,
+  baseCostInCents: true,
+  projectId: true,
+  organizationId: true,
+  friendlyId: true,
+  lockedById: true,
+  lockedQueueId: true,
+  queue: true,
+  attemptNumber: true,
+  status: true,
+  ttl: true,
+  metadata: true,
+  metadataType: true,
+  machinePreset: true,
+  payload: true,
+  payloadType: true,
+  runTags: true,
+  isTest: true,
+  replayedFromTaskRunFriendlyId: true,
+  idempotencyKey: true,
+  idempotencyKeyOptions: true,
+  startedAt: true,
+  maxAttempts: true,
+  taskVersion: true,
+  maxDurationInSeconds: true,
+  usageDurationMs: true,
+  costInCents: true,
+  traceContext: true,
+  priorityMs: true,
+  batchId: true,
+  realtimeStreamsVersion: true,
+  runtimeEnvironmentId: true,
+  parentTaskRunId: true,
+  rootTaskRunId: true,
+  workerQueue: true,
+  region: true,
+  taskEventStore: true,
+} as const;
+
+const RETRY_SELECT = {
+  id: true,
+  friendlyId: true,
+  status: true,
+  attemptNumber: true,
+  spanId: true,
+  queue: true,
+  workerQueue: true,
+  taskIdentifier: true,
+  traceContext: true,
+  baseCostInCents: true,
+  runTags: true,
+  batchId: true,
+  createdAt: true,
+  completedAt: true,
+  updatedAt: true,
+  taskEventStore: true,
+  runtimeEnvironmentId: true,
+} as const;
+
+const COMPLETE_SELECT = {
+  id: true,
+  friendlyId: true,
+  status: true,
+  attemptNumber: true,
+  spanId: true,
+  updatedAt: true,
+  associatedWaitpoint: { select: { id: true } },
+  batchId: true,
+  createdAt: true,
+  completedAt: true,
+  taskEventStore: true,
+  parentTaskRunId: true,
+  usageDurationMs: true,
+  costInCents: true,
+  runtimeEnvironmentId: true,
+  projectId: true,
+} as const;
+
+const FAIL_SELECT = {
+  id: true,
+  friendlyId: true,
+  status: true,
+  attemptNumber: true,
+  spanId: true,
+  batchId: true,
+  parentTaskRunId: true,
+  updatedAt: true,
+  usageDurationMs: true,
+  costInCents: true,
+  runtimeEnvironmentId: true,
+  associatedWaitpoint: { select: { id: true } },
+  taskEventStore: true,
+  createdAt: true,
+  completedAt: true,
+} as const;
+
+const RESUME_SELECT = {
+  id: true,
+  status: true,
+  attemptNumber: true,
+  organizationId: true,
+  runtimeEnvironmentId: true,
+  projectId: true,
+  updatedAt: true,
+  createdAt: true,
+  runTags: true,
+  batchId: true,
+} as const;
+
+// The engine's attempt-start data for a first attempt.
+const FIRST_ATTEMPT = {
+  attemptNumber: 1,
+  executedAt: snapshotAt(2),
+  isWarmStart: false,
+  annotations: { triggerSource: "sdk", workerCell: "cell-b" },
+};
+
+async function lockedAfterBirth(store: RunStore, runId: string, data: Partial<CreateRunData> = {}) {
+  await createdWithBirth(store, runId, data);
+  await store.lockRunToWorker(runId, lockInput(runId));
+}
+
+const completionInput = (runId: string, extra: Record<string, unknown> = {}) =>
+  buildActiveRunCompletionInput(runId, {
+    snapshot: { id: `fin_${runId}`, createdAt: snapshotAt(3) },
+    ...extra,
+  });
+
+const failure = (status: TaskRunStatus) => ({
+  status,
+  completedAt: snapshotAt(4),
+  error: { type: "INTERNAL_ERROR" as const, code: "TASK_RUN_CRASHED" as const, message: "crashed" },
+  usageDurationMs: 2_000,
+  costInCents: 1.5,
+});
+
+// The statuses `runStatusFromError` returns.
+const PERMANENT_FAILURE_STATUSES = [
+  "COMPLETED_WITH_ERRORS",
+  "CANCELED",
+  "TIMED_OUT",
+  "CRASHED",
+  "SYSTEM_FAILURE",
+] as const;
+
+const MARKED_READ = { select: { annotations: true, updatedAt: true } };
+
+function ttlCase(
+  name: string,
+  run: DifferentialCase["run"],
+  options: Pick<DifferentialCase, "throws"> = {}
+): DifferentialCase {
+  return { name, group: "TTL expiry", run, ...options };
+}
+
+function pendingVersionCase(
+  name: string,
+  run: DifferentialCase["run"],
+  options: Pick<DifferentialCase, "throws"> = {}
+): DifferentialCase {
+  return { name, group: "Pending version", run, ...options };
+}
+
+// The `select`s of the engine's `RunAttemptSystem.cancelRun`, `TtlSystem.expireRun` and
+// `DequeueSystem.#pendingVersion`, copied.
+const CANCEL_RUN_SELECT = {
+  id: true,
+  friendlyId: true,
+  status: true,
+  attemptNumber: true,
+  spanId: true,
+  batchId: true,
+  createdAt: true,
+  completedAt: true,
+  taskEventStore: true,
+  parentTaskRunId: true,
+  delayUntil: true,
+  updatedAt: true,
+  runtimeEnvironmentId: true,
+  associatedWaitpoint: { select: { id: true } },
+  childRuns: { select: { id: true } },
+} as const;
+
+const EXPIRE_RUN_SELECT = {
+  id: true,
+  runtimeEnvironmentId: true,
+  spanId: true,
+  ttl: true,
+  updatedAt: true,
+  associatedWaitpoint: { select: { id: true } },
+  createdAt: true,
+  completedAt: true,
+  taskEventStore: true,
+  parentTaskRunId: true,
+  expiredAt: true,
+  status: true,
+} as const;
+
+const PARK_SELECT = {
+  id: true,
+  runtimeEnvironmentId: true,
+  status: true,
+  attemptNumber: true,
+  updatedAt: true,
+  createdAt: true,
+  runTags: true,
+  batchId: true,
+} as const;
+
+const cancelInput = (extra: Record<string, unknown> = {}) => ({
+  completedAt: snapshotAt(6),
+  error: { type: "STRING_ERROR" as const, raw: "Canceled by user" },
+  ...extra,
+});
+
+const expireInput = (runId: string) =>
+  buildActiveRunExpireInput(runId, { id: `exp_${runId}`, createdAt: snapshotAt(5) });
+
+const parkedExpireInput = (runId: string) => ({
+  ...expireInput(runId),
+  statusReason: "EXTERNAL_DEPLOYMENT_NOT_FOUND",
+});
+
+// Created with the birth entry and status PENDING: not parked.
+const notParkedWithBirth = (store: RunStore, runId: string) =>
+  store.createRun(
+    buildActiveRunCreateInput(runId, {
+      data: { status: "PENDING" },
+      snapshot: { id: `birth_${runId}`, createdAt: snapshotAt(0) },
+    })
+  );
+
+const latestOf = async (store: RunStore, runId: string) =>
+  snapshotOutcome(await store.findLatestExecutionSnapshot(runId));
+
+// The engine's promotion unit, with the QUEUED snapshot on the birth entry.
+const promotionUnit = (store: RunStore, runId: string) =>
+  store.runInTransaction(runId, async (unit, tx) => {
+    const promoted = await unit.promotePendingVersionRuns(runId, { status: "PENDING" }, tx);
+    if (promoted.count === 0) return false;
+    await unit.findRunOrThrow({ id: runId }, tx);
+    await unit.createExecutionSnapshot(
+      transitionInput(runId, 1, {
+        run: { id: runId, status: "PENDING" },
+        snapshot: { executionStatus: "QUEUED", description: "Run was QUEUED" },
+      }),
+      tx
+    );
+    return true;
+  });
+
+// The marker on a run created with these annotations, then the run.
+async function markedWith(store: RunStore, runId: string, annotations: unknown) {
+  await store.createRun(
+    buildActiveRunCreateInput(runId, { data: { annotations } as Partial<CreateRunData> })
+  );
+  const marked = await store.markRunWaitpointsOnStore(runId);
+  return { marked, run: await store.findRun({ id: runId }, MARKED_READ) };
+}
+
+// One root run taken through every root write in the order a run meets them, each answer
+// collected, then the runs that end by failure, expiry, a failed create, a promotion, a parked expiry
+// and a cancel, each read back.
+async function rootSequence(store: RunStore, runId: string) {
+  const relocked = buildActiveRunLockInput(runId, {
+    snapshot: {
+      id: `relock_${runId}`,
+      createdAt: snapshotAt(2),
+      previousSnapshotId: `lock_${runId}`,
+    },
+  });
+  const born = await createdWithBirth(store, runId);
+  const locked = await store.lockRunToWorker(runId, lockInput(runId));
+  const requeued = await store.requeueRun(runId, MOVED);
+  const relockedRun = await store.lockRunToWorker(runId, relocked);
+  const attemptStarted = await store.runInTransaction(runId, async (unit, tx) => {
+    const run = await unit.startAttempt(runId, FIRST_ATTEMPT, { select: START_ATTEMPT_SELECT }, tx);
+    const written = await unit.createExecutionSnapshot(
+      buildActiveRunSnapshotInput(runId, {
+        id: `exec_${runId}`,
+        createdAt: snapshotAt(3),
+        previousSnapshotId: `relock_${runId}`,
+      }),
+      tx
+    );
+    return { run, written: snapshotOutcome(written, { write: true }) };
+  });
+  const retried = await store.recordRetryOutcome(
+    runId,
+    { machinePreset: "large-1x", usageDurationMs: 3_000, costInCents: 2.25 },
+    { select: RETRY_SELECT }
+  );
+  const secondAttempt = await store.startAttempt(
+    runId,
+    { attemptNumber: 2, isWarmStart: true },
+    { select: START_ATTEMPT_SELECT }
+  );
+  const metadata = await store.updateMetadata(runId, metadataSet(), {});
+  const metadataWithVersion = await store.updateMetadata(runId, metadataSet('{"b":2}'), {
+    expectedMetadataVersion: await versionOf(store, runId),
+  });
+  const tagged = await store.pushTags(runId, ["t1", "t2"], {
+    runtimeEnvironmentId: `env_${runId}`,
+  });
+  const streamed = await store.pushRealtimeStream(runId, "stream-1");
+  const blockedOn = await blocked(store, runId, [waitpointOf(runId, 1), waitpointOf(runId, 2)]);
+  const edges = await store.findManyTaskRunWaitpoints({ where: { taskRunId: runId } });
+  const first = edges.find((edge) => edge.waitpointId === waitpointOf(runId, 1))!;
+  const unblocked = await store.deleteManyTaskRunWaitpoints({
+    where: { taskRunId: runId, id: { in: [first.id] } },
+  });
+  const marked = await store.markRunWaitpointsOnStore(runId);
+  const suspended = await store.suspendForCheckpoint(runId, { include: {} });
+  const resumed = await store.resumeFromCheckpoint(runId, { select: RESUME_SELECT });
+  const completed = await store.completeAttemptSuccess(
+    runId,
+    buildActiveRunCompletionInput(runId, {
+      snapshot: { id: `fin_${runId}`, createdAt: snapshotAt(4), attemptNumber: 2 },
+    }),
+    { select: COMPLETE_SELECT }
+  );
+  const memberAfter = await store.recordBulkActionMembership(runId, "bulk_1");
+  const taggedAfter = await store.pushTags(runId, ["t3"], {
+    runtimeEnvironmentId: `env_${runId}`,
+  });
+  const run = await store.findRun({ id: runId });
+
+  const failedId = relatedRunId(runId, 1);
+  await createdWithBirth(store, failedId);
+  await store.lockRunToWorker(failedId, lockInput(failedId));
+  const failed = await store.failRunPermanently(failedId, failure("CRASHED"), {
+    select: FAIL_SELECT,
+  });
+  const failedRun = await store.findRun({ id: failedId });
+
+  const expiredId = relatedRunId(runId, 2);
+  await notParkedWithBirth(store, expiredId);
+  const expired = await store.expireRun(expiredId, expireInput(expiredId), {
+    select: EXPIRE_RUN_SELECT,
+  });
+  const expiredRun = await store.findRun({ id: expiredId });
+
+  const bornFailedId = relatedRunId(runId, 3);
+  const bornFailed = await store.createFailedRun(buildActiveRunFailedInput(bornFailedId));
+  const bornFailedRun = await store.findRun({ id: bornFailedId });
+
+  const promotedId = relatedRunId(runId, 4);
+  await notParkedWithBirth(store, promotedId);
+  const parkedToPromote = await store.parkPendingVersion(
+    promotedId,
+    { statusReason: "NO_DEPLOYMENT" },
+    { select: PARK_SELECT }
+  );
+  const promoted = await store.promotePendingVersionRuns(promotedId, { status: "PENDING" });
+  const promotedRun = await store.findRun({ id: promotedId });
+
+  const parkedExpiredId = relatedRunId(runId, 5);
+  await notParkedWithBirth(store, parkedExpiredId);
+  const parkedToExpire = await store.parkPendingVersion(
+    parkedExpiredId,
+    { statusReason: "NO_DEPLOYMENT" },
+    { select: PARK_SELECT }
+  );
+  const parkedExpired = await store.expireParkedRun(
+    parkedExpiredId,
+    parkedExpireInput(parkedExpiredId)
+  );
+  const parkedExpiredRun = await store.findRun({ id: parkedExpiredId });
+
+  const cancelledId = relatedRunId(runId, 6);
+  await created(store, cancelledId);
+  const cancelled = await store.cancelRun(cancelledId, cancelInput(), {
+    select: CANCEL_RUN_SELECT,
+  });
+  const cancelledRun = await store.findRun({ id: cancelledId });
+
+  return {
+    born,
+    locked,
+    requeued,
+    relocked: relockedRun,
+    attemptStarted,
+    retried,
+    secondAttempt,
+    metadata,
+    metadataWithVersion,
+    tagged,
+    streamed,
+    blockedOn,
+    unblocked,
+    marked,
+    suspended,
+    resumed,
+    completed,
+    memberAfter,
+    taggedAfter,
+    run,
+    failed,
+    failedRun,
+    expired,
+    expiredRun,
+    bornFailed,
+    bornFailedRun,
+    parkedToPromote,
+    promoted,
+    promotedRun,
+    parkedToExpire,
+    parkedExpired,
+    parkedExpiredRun,
+    cancelled,
+    cancelledRun,
+  };
+}
+
+function delayCase(
+  name: string,
+  run: DifferentialCase["run"],
+  options: Pick<DifferentialCase, "throws"> = {}
+): DifferentialCase {
+  return { name, group: "Delay and rescheduling", run, ...options };
+}
+
+function debounceCase(
+  name: string,
+  run: DifferentialCase["run"],
+  options: Pick<DifferentialCase, "throws"> = {}
+): DifferentialCase {
+  return { name, group: "Debounce", run, ...options };
+}
+
+function keyCase(name: string, run: DifferentialCase["run"]): DifferentialCase {
+  return { name, group: "Idempotency-key fields", run };
+}
+
+// A run delayed until `snapshotAt(30)`, with its `DELAYED` birth entry, and `data` over the create.
+function delayedWithBirth(store: RunStore, runId: string, data: Partial<CreateRunData> = {}) {
+  const input = buildActiveRunDelayedInput(runId, snapshotAt(30));
+  return store.createRun({
+    data: { ...input.data, ...data },
+    snapshot: { ...input.snapshot, id: `birth_${runId}`, createdAt: snapshotAt(0) },
+  });
+}
+
+// `DelayedRunSystem.rescheduleDelayedRun`'s snapshot, with a fixed id and time.
+const rescheduleSnapshot = (runId: string, extra: Record<string, unknown> = {}) =>
+  buildActiveRunRescheduleSnapshot(runId, {
+    id: `resched_${runId}`,
+    createdAt: snapshotAt(5),
+    ...extra,
+  });
+
+const DEBOUNCE_DATA = {
+  debounce: { key: "debounce_key", delay: "5s", createdAt: new Date("2026-03-01T11:59:00.000Z") },
+};
+
+// The idempotency-key fields of a keyed run, its key of its own: the counterpart's unique index on
+// (environment, task, key) refuses a shared one.
+const keyedData = (runId: string): Partial<CreateRunData> => ({
+  idempotencyKey: `key_${runId}`,
+  idempotencyKeyExpiresAt: new Date("2026-03-02T12:00:00.000Z"),
+  idempotencyKeyOptions: { key: "user-key", scope: "global" },
+});
+
+const KEY_READ = {
+  select: { idempotencyKey: true, idempotencyKeyExpiresAt: true, idempotencyKeyOptions: true },
+};
+
+const keyRead = (store: RunStore, runId: string) => store.findRun({ id: runId }, KEY_READ);
+
+function spawnedCase(name: string, run: DifferentialCase["run"]): DifferentialCase {
+  return { name, group: "Parent and child", run };
+}
+
+function batchCase(name: string, run: DifferentialCase["run"]): DifferentialCase {
+  return { name, group: "Batch membership", run };
+}
+
+const childData = (parent: string, root: string, depth: number) => ({
+  parentTaskRunId: parent,
+  rootTaskRunId: root,
+  depth,
+});
+
+// The row's run as a root: depth 0.
+const createdRoot = (store: RunStore, runId: string) =>
+  store.createRun(buildActiveRunCreateInput(runId, { data: { depth: 0 } }));
+
+// The family: the root (the row's run), its child and the child's child, created in that order; the
+// run-ops `TaskRun` has a foreign key on the parent and the root.
+async function familyOf(store: RunStore, runId: string) {
+  await createdRoot(store, runId);
+  const child = await relatedRun(store, runId, 1, childData(runId, runId, 1));
+  const grandchild = await relatedRun(store, runId, 2, childData(child, runId, 2));
+  return { child, grandchild };
+}
+
+// Postgres defines no order on `childRuns`: a row compares them sorted by id.
+function withSortedChildren(row: unknown): unknown {
+  const childRuns = (row as { childRuns?: unknown } | null)?.childRuns;
+  return Array.isArray(childRuns) ? { ...(row as object), childRuns: sortedById(childRuns) } : row;
+}
+
+// A born-final child or batch member in the row's tenant.
+const createdFailed = (store: RunStore, runId: string, id: string, data: object) =>
+  store.createFailedRun(
+    buildActiveRunFailedInput(id, {
+      data: {
+        runtimeEnvironmentId: `env_${runId}`,
+        projectId: `proj_${runId}`,
+        organizationId: `org_${runId}`,
+        ...data,
+      },
+    })
+  );
+
+// The batch record, which this store does not hold (the batches project's): the run-ops `TaskRun`
+// has a foreign key on `batchId`.
+async function createdBatch(store: RunStore, runId: string, batchId: string) {
+  try {
+    await store.createBatchTaskRun({
+      id: batchId,
+      friendlyId: batchId,
+      runtimeEnvironmentId: `env_${runId}`,
+      status: "PENDING",
+      runCount: 2,
+      expectedCount: 2,
+      batchVersion: "runengine:v2",
+      sealed: false,
+    });
+  } catch (error) {
+    if (!(error instanceof ActiveRunStoreUnsupportedError)) throw error;
+  }
+}
+
+// The read of the engine's `BatchSystem.#tryCompleteBatch`, copied.
+const batchCompletionRead = (runId: string, batchId: string) => ({
+  select: { id: true, status: true },
+  where: { batchId, runtimeEnvironmentId: `env_${runId}` },
+});
 
 const DIFFERENTIAL_CASES: DifferentialCase[] = [
   {
@@ -1419,6 +2101,648 @@ const DIFFERENTIAL_CASES: DifferentialCase[] = [
     await entryRun(store, runId, 0);
     return store.findRuns({ where: { parentTaskRunId: runId } });
   }),
+  queueCase(
+    "lockRunToWorker after the birth, then the run and the latest",
+    async (store, runId) => {
+      await createdWithBirth(store, runId);
+      const locked = await store.lockRunToWorker(runId, lockInput(runId));
+      return {
+        locked,
+        run: await store.findRun({ id: runId }),
+        latest: snapshotOutcome(await store.findLatestExecutionSnapshot(runId)),
+      };
+    }
+  ),
+  queueCase("lockRunToWorker with null versions and limits, then the run", async (store, runId) => {
+    await createdWithBirth(store, runId);
+    const locked = await store.lockRunToWorker(
+      runId,
+      lockInput(runId, {
+        sdkVersion: null,
+        cliVersion: null,
+        maxDurationInSeconds: null,
+        maxAttempts: undefined,
+        lockedRetryConfig: undefined,
+      })
+    );
+    // The lock answers `lockedRunSelect` only; the versions it leaves are read from the run.
+    return { locked, run: await store.findRun({ id: runId }) };
+  }),
+  queueCase(
+    "lockRunToWorker for a run never created",
+    (store, runId) => store.lockRunToWorker(runId, lockInput(runId)),
+    { throws: true }
+  ),
+  queueCase("requeueRun to another worker queue, then the run", async (store, runId) => {
+    await createdWithBirth(store, runId);
+    const requeued = await store.requeueRun(runId, {
+      select: { id: true, status: true, attemptNumber: true },
+      workerQueue: "worker-queue-moved",
+    });
+    return { requeued, run: await store.findRun({ id: runId }) };
+  }),
+  queueCase(
+    "requeueRun with an id select and no worker queue, then the run",
+    async (store, runId) => {
+      await createdWithBirth(store, runId);
+      const requeued = await store.requeueRun(runId, { select: { id: true } });
+      return { requeued, run: await store.findRun({ id: runId }) };
+    }
+  ),
+  queueCase(
+    "requeueRun for a run never created",
+    (store, runId) => store.requeueRun(runId, { select: { id: true } }),
+    { throws: true }
+  ),
+  unitCase("a unit that requeues and reads the run back", async (store, runId) => {
+    await createdWithBirth(store, runId);
+    const value = await store.runInTransaction(runId, async (unit, tx) => {
+      await unit.requeueRun(runId, MOVED, tx);
+      return unit.findRunOrThrow({ id: runId }, tx);
+    });
+    return { value, run: await store.findRun({ id: runId }) };
+  }),
+  unitCase("a unit that requeues and then throws", async (store, runId) => {
+    await createdWithBirth(store, runId);
+    let calls = 0;
+    const error = await outcomeOf(() =>
+      store.runInTransaction(runId, async (unit, tx) => {
+        calls++;
+        await unit.requeueRun(runId, MOVED, tx);
+        throw new Error("callback failed");
+      })
+    );
+    return { error, calls, run: await store.findRun({ id: runId }) };
+  }),
+  unitCase("a unit of a requeue and a snapshot", async (store, runId) => {
+    await createdWithBirth(store, runId);
+    const value = await store.runInTransaction(runId, async (unit, tx) => {
+      const requeued = await unit.requeueRun(runId, MOVED, tx);
+      const written = await unit.createExecutionSnapshot(
+        transitionInput(runId, 1, {
+          run: { id: runId, status: "PENDING" },
+          snapshot: { executionStatus: "QUEUED", description: "Run was QUEUED" },
+        }),
+        tx
+      );
+      return { requeued, written: snapshotOutcome(written, { write: true }) };
+    });
+    return {
+      value,
+      run: await store.findRun({ id: runId }),
+      latest: snapshotOutcome(await store.findLatestExecutionSnapshot(runId)),
+    };
+  }),
+  unitCase(
+    "a unit that requeues a run never created",
+    (store, runId) =>
+      store.runInTransaction(runId, (unit, tx) => unit.requeueRun(runId, MOVED, tx)),
+    { throws: true }
+  ),
+  attemptCase("startAttempt of a first attempt, then the run", async (store, runId) => {
+    await lockedAfterBirth(store, runId);
+    const started = await store.startAttempt(runId, FIRST_ATTEMPT, {
+      select: START_ATTEMPT_SELECT,
+    });
+    return { started, run: await store.findRun({ id: runId }) };
+  }),
+  attemptCase("startAttempt of a second attempt, then the run", async (store, runId) => {
+    await lockedAfterBirth(store, runId);
+    await store.startAttempt(runId, FIRST_ATTEMPT, { select: START_ATTEMPT_SELECT });
+    const started = await store.startAttempt(
+      runId,
+      { attemptNumber: 2, isWarmStart: true },
+      { select: START_ATTEMPT_SELECT }
+    );
+    return { started, run: await store.findRun({ id: runId }) };
+  }),
+  attemptCase("the attempt-start unit, then the run and the latest", async (store, runId) => {
+    await lockedAfterBirth(store, runId);
+    const value = await store.runInTransaction(runId, async (unit, tx) => {
+      const run = await unit.startAttempt(
+        runId,
+        FIRST_ATTEMPT,
+        { select: START_ATTEMPT_SELECT },
+        tx
+      );
+      const written = await unit.createExecutionSnapshot(
+        buildActiveRunSnapshotInput(runId, {
+          id: `exec_${runId}`,
+          createdAt: snapshotAt(2),
+          previousSnapshotId: `lock_${runId}`,
+        }),
+        tx
+      );
+      return { run, written: snapshotOutcome(written, { write: true }) };
+    });
+    return {
+      value,
+      run: await store.findRun({ id: runId }),
+      latest: snapshotOutcome(await store.findLatestExecutionSnapshot(runId)),
+    };
+  }),
+  ...[
+    ["with", "large-1x"],
+    ["without", undefined],
+  ].map(([label, machinePreset]) =>
+    attemptCase(
+      `recordRetryOutcome ${label} a machine preset, then the run`,
+      async (store, runId) => {
+        await lockedAfterBirth(store, runId);
+        const recorded = await store.recordRetryOutcome(
+          runId,
+          { machinePreset, usageDurationMs: 3_000, costInCents: 2.25 },
+          { select: RETRY_SELECT }
+        );
+        return { recorded, run: await store.findRun({ id: runId }) };
+      }
+    )
+  ),
+  ...[
+    ["with", {}],
+    ["without", { output: undefined }],
+  ].map(([label, extra]) =>
+    attemptCase(
+      `completeAttemptSuccess ${label} an output, then the run and the latest`,
+      async (store, runId) => {
+        await lockedAfterBirth(store, runId);
+        const completed = await store.completeAttemptSuccess(
+          runId,
+          completionInput(runId, extra as Record<string, unknown>),
+          { select: COMPLETE_SELECT }
+        );
+        return {
+          completed,
+          run: await store.findRun({ id: runId }),
+          runs: await store.findRuns({ where: { id: { in: [runId] } } }),
+          latest: snapshotOutcome(await store.findLatestExecutionSnapshot(runId)),
+        };
+      }
+    )
+  ),
+  attemptCase(
+    "startAttempt for a run never created",
+    (store, runId) => store.startAttempt(runId, FIRST_ATTEMPT, { select: START_ATTEMPT_SELECT }),
+    { throws: true }
+  ),
+  attemptCase(
+    "recordRetryOutcome for a run never created",
+    (store, runId) =>
+      store.recordRetryOutcome(
+        runId,
+        { usageDurationMs: 3_000, costInCents: 2.25 },
+        { select: RETRY_SELECT }
+      ),
+    { throws: true }
+  ),
+  attemptCase(
+    "completeAttemptSuccess for a run never created",
+    (store, runId) =>
+      store.completeAttemptSuccess(runId, completionInput(runId), { select: COMPLETE_SELECT }),
+    { throws: true }
+  ),
+  ...PERMANENT_FAILURE_STATUSES.map((status) =>
+    statusCase(`failRunPermanently with ${status}, then the run`, async (store, runId) => {
+      await createdWithBirth(store, runId);
+      const failed = await store.failRunPermanently(runId, failure(status), {
+        select: FAIL_SELECT,
+      });
+      return { failed, run: await store.findRun({ id: runId }) };
+    })
+  ),
+  statusCase("suspendForCheckpoint, then the run", async (store, runId) => {
+    await createdWithBirth(store, runId);
+    const suspended = await store.suspendForCheckpoint(runId, { include: {} });
+    return { suspended, run: await store.findRun({ id: runId }) };
+  }),
+  statusCase("resumeFromCheckpoint, then the run", async (store, runId) => {
+    await createdWithBirth(store, runId);
+    const resumed = await store.resumeFromCheckpoint(runId, { select: RESUME_SELECT });
+    return { resumed, run: await store.findRun({ id: runId }) };
+  }),
+  statusCase(
+    "failRunPermanently for a run never created",
+    (store, runId) => store.failRunPermanently(runId, failure("CRASHED"), { select: FAIL_SELECT }),
+    { throws: true }
+  ),
+  statusCase(
+    "suspendForCheckpoint for a run never created",
+    (store, runId) => store.suspendForCheckpoint(runId, { include: {} }),
+    { throws: true }
+  ),
+  statusCase(
+    "resumeFromCheckpoint for a run never created",
+    (store, runId) => store.resumeFromCheckpoint(runId, { select: RESUME_SELECT }),
+    { throws: true }
+  ),
+  markerCase("markRunWaitpointsOnStore on the fixture's annotations", async (store, runId) => {
+    await createdWithBirth(store, runId);
+    const marked = await store.markRunWaitpointsOnStore(runId);
+    return { marked, run: await store.findRun({ id: runId }, MARKED_READ) };
+  }),
+  ...(
+    [
+      ["no annotations", undefined],
+      ["annotations that are an array", ["a"]],
+      ["a false marker and another key", { waitpointsOnStore: false, keep: 1 }],
+      ["a marker that is a string, not true", { waitpointsOnStore: "true", keep: 1 }],
+      ["an empty object", {}],
+      // Fifteen significant digits, which Lua's JSON encoder would round to fourteen. A number of
+      // seventeen digits is not used: the counterpart's own read of it already differs.
+      ["a fraction and a path", { ratio: 0.123456789012345, path: "a/b" }],
+    ] as const
+  ).map(([label, annotations]) =>
+    markerCase(`markRunWaitpointsOnStore on ${label}`, (store, runId) =>
+      markedWith(store, runId, annotations)
+    )
+  ),
+  markerCase("markRunWaitpointsOnStore twice", async (store, runId) => {
+    const first = await markedWith(store, runId, undefined);
+    const second = await store.markRunWaitpointsOnStore(runId);
+    const run = await store.findRun({ id: runId }, MARKED_READ);
+    return {
+      second,
+      run,
+      updatedAtUnchanged: run?.updatedAt.getTime() === first.run?.updatedAt.getTime(),
+    };
+  }),
+  markerCase(
+    "markRunWaitpointsOnStore for a run never created",
+    (store, runId) => store.markRunWaitpointsOnStore(runId),
+    { throws: true }
+  ),
+  changeCase("updateMetadata without the version, then the run", async (store, runId) => {
+    await created(store, runId);
+    const updated = await store.updateMetadata(runId, metadataSet(), {});
+    return { updated, run: await store.findRun({ id: runId }, METADATA_READ) };
+  }),
+  changeCase("updateMetadata with the matching version, then the run", async (store, runId) => {
+    await created(store, runId);
+    const expectedMetadataVersion = await versionOf(store, runId);
+    const updated = await store.updateMetadata(runId, metadataSet(), { expectedMetadataVersion });
+    return { updated, run: await store.findRun({ id: runId }, METADATA_READ) };
+  }),
+  changeCase("updateMetadata with a stale version, then the run", async (store, runId) => {
+    await created(store, runId);
+    const expectedMetadataVersion = (await versionOf(store, runId)) + 5;
+    const updated = await store.updateMetadata(runId, metadataSet(), { expectedMetadataVersion });
+    return { updated, run: await store.findRun({ id: runId }, METADATA_READ) };
+  }),
+  changeCase("updateMetadata removing the metadata, then the run", async (store, runId) => {
+    await created(store, runId);
+    const updated = await store.updateMetadata(runId, metadataSet(null), {});
+    return { updated, run: await store.findRun({ id: runId }, METADATA_READ) };
+  }),
+  changeCase("updateMetadata twice with the same version, then the run", async (store, runId) => {
+    await created(store, runId);
+    const expectedMetadataVersion = await versionOf(store, runId);
+    const first = await store.updateMetadata(runId, metadataSet(), { expectedMetadataVersion });
+    const second = await store.updateMetadata(runId, metadataSet('{"b":2}'), {
+      expectedMetadataVersion,
+    });
+    return { first, second, run: await store.findRun({ id: runId }, METADATA_READ) };
+  }),
+  changeCase("updateMetadata past the Int range, then the run", async (store, runId) => {
+    await created(store, runId);
+    const toLargest = { ...metadataSet(), metadataVersion: { increment: 2_147_483_646 } };
+    const largest = await store.updateMetadata(runId, toLargest, {});
+    const past = await outcomeOf(() => store.updateMetadata(runId, metadataSet('{"b":2}'), {}));
+    const pastWithVersion = await outcomeOf(() =>
+      store.updateMetadata(runId, metadataSet('{"b":2}'), {
+        expectedMetadataVersion: 2_147_483_647,
+      })
+    );
+    return {
+      largest,
+      past,
+      pastWithVersion,
+      run: await store.findRun({ id: runId }, METADATA_READ),
+    };
+  }),
+  changeCase("pushTags, then the run's tags", async (store, runId) => {
+    await created(store, runId);
+    const pushed = await store.pushTags(runId, ["t1", "t2"], {
+      runtimeEnvironmentId: `env_${runId}`,
+    });
+    return { pushed, run: await listRead(store, runId) };
+  }),
+  changeCase(
+    "pushTags twice with an overlapping tag, then the run's tags",
+    async (store, runId) => {
+      await created(store, runId);
+      const where = { runtimeEnvironmentId: `env_${runId}` };
+      const first = await store.pushTags(runId, ["t1", "t2"], where);
+      const second = await store.pushTags(runId, ["t2", "t3"], where);
+      return { first, second, run: await listRead(store, runId) };
+    }
+  ),
+  changeCase("pushTags in another environment, then the run's tags", async (store, runId) => {
+    await created(store, runId);
+    const pushed = await outcomeOf(() =>
+      store.pushTags(runId, ["t1"], { runtimeEnvironmentId: "env_other" })
+    );
+    return { pushed, run: await listRead(store, runId) };
+  }),
+  changeCase("pushRealtimeStream twice, then the run's streams", async (store, runId) => {
+    await created(store, runId);
+    const first = await store.pushRealtimeStream(runId, "stream-1");
+    const second = await store.pushRealtimeStream(runId, "stream-2");
+    return { first, second, run: await listRead(store, runId) };
+  }),
+  membershipCase(
+    "recordBulkActionMembership twice, then the run's bulk actions",
+    async (store, runId) => {
+      await created(store, runId);
+      const first = await store.recordBulkActionMembership(runId, "bulk_1");
+      const second = await store.recordBulkActionMembership(runId, "bulk_2");
+      return { first, second, run: await listRead(store, runId) };
+    }
+  ),
+  ...CHANGE_WRITES.map(([label, write]) =>
+    (label === "recordBulkActionMembership" ? membershipCase : changeCase)(
+      `${label} on a completed run, then the run`,
+      async (store, runId) => {
+        await completedRun(store, runId);
+        const written = await write(store, runId);
+        return {
+          written,
+          run: await store.findRun({ id: runId }, METADATA_READ),
+          lists: await listRead(store, runId),
+        };
+      }
+    )
+  ),
+  ...CHANGE_WRITES.map(([label, write]) =>
+    (label === "recordBulkActionMembership" ? membershipCase : changeCase)(
+      `${label} for a run never created`,
+      (store, runId) => write(store, runId),
+      // A versioned metadata write answers `{ count: 0 }`; every other write throws.
+      label === "updateMetadata with the version" ? {} : { throws: true }
+    )
+  ),
+  bornFinalCase("createFailedRun of a child, then the run and the latest", async (store, runId) => {
+    const parent = await relatedRun(store, runId, 1);
+    const failed = await store.createFailedRun(
+      buildActiveRunFailedInput(runId, {
+        data: {
+          parentTaskRunId: parent,
+          rootTaskRunId: parent,
+          depth: 1,
+          resumeParentOnCompletion: true,
+        },
+      })
+    );
+    return {
+      failed,
+      run: await store.findRun({ id: runId }),
+      latest: await store.findLatestExecutionSnapshot(runId),
+    };
+  }),
+  bornFinalCase("createFailedRun with a held run id", async (store, runId) => {
+    await store.createFailedRun(buildActiveRunFailedInput(runId));
+    const second = await outcomeOf(() => store.createFailedRun(buildActiveRunFailedInput(runId)));
+    return { second, run: await store.findRun({ id: runId }) };
+  }),
+  bornFinalCase(
+    "createFailedRun with no parent, then tags and a bulk action",
+    async (store, runId) => {
+      const failed = await store.createFailedRun(buildActiveRunFailedInput(runId));
+      const tagged = await store.pushTags(runId, ["t1"], { runtimeEnvironmentId: `env_${runId}` });
+      const member = await store.recordBulkActionMembership(runId, "bulk_1");
+      return { failed, tagged, member, run: await store.findRun({ id: runId }) };
+    }
+  ),
+  bornFinalCase("createRun with Json numbers, then the annotations", async (store, runId) => {
+    await store.createRun(
+      buildActiveRunCreateInput(runId, {
+        data: { annotations: JSON_NUMBERS } as Partial<CreateRunData>,
+      })
+    );
+    return store.findRun({ id: runId }, { select: { annotations: true } });
+  }),
+  bornFinalCase(
+    "createRun with the largest finite Json numbers, then the annotations",
+    async (store, runId) => {
+      await store.createRun(
+        buildActiveRunCreateInput(runId, {
+          data: { annotations: JSON_NUMBER_EXTREMES } as Partial<CreateRunData>,
+        })
+      );
+      return store.findRun({ id: runId }, { select: { annotations: true } });
+    }
+  ),
+  bornFinalCase("startAttempt with Json numbers, then the annotations", async (store, runId) => {
+    await lockedAfterBirth(store, runId);
+    await store.startAttempt(
+      runId,
+      { ...FIRST_ATTEMPT, annotations: JSON_NUMBERS },
+      { select: { annotations: true } }
+    );
+    return store.findRun({ id: runId }, { select: { annotations: true } });
+  }),
+  bornFinalCase("createFailedRun with Json numbers, then the error", async (store, runId) => {
+    await store.createFailedRun(
+      buildActiveRunFailedInput(runId, {
+        data: { error: { type: "STRING_ERROR", raw: "failed", numbers: JSON_NUMBERS } },
+      })
+    );
+    return store.findRun({ id: runId }, { select: { error: true } });
+  }),
+  membershipCase("cancelRun on a created run, then the run", async (store, runId) => {
+    await created(store, runId);
+    const cancelled = await store.cancelRun(runId, cancelInput(), { select: CANCEL_RUN_SELECT });
+    return { cancelled, run: await store.findRun({ id: runId }) };
+  }),
+  membershipCase("cancelRun with a bulk action, then the run", async (store, runId) => {
+    await created(store, runId);
+    const cancelled = await store.cancelRun(runId, cancelInput({ bulkActionId: "bulk_1" }), {
+      select: CANCEL_RUN_SELECT,
+    });
+    return { cancelled, run: await store.findRun({ id: runId }) };
+  }),
+  membershipCase("cancelRun without completedAt, then the run", async (store, runId) => {
+    await store.createRun(
+      buildActiveRunCreateInput(runId, {
+        data: { completedAt: snapshotAt(2) } as Partial<CreateRunData>,
+      })
+    );
+    const cancelled = await store.cancelRun(runId, cancelInput({ completedAt: undefined }), {
+      select: CANCEL_RUN_SELECT,
+    });
+    return { cancelled, run: await store.findRun({ id: runId }) };
+  }),
+  membershipCase("cancelRun with usage and cost, then the run", async (store, runId) => {
+    await created(store, runId);
+    const cancelled = await store.cancelRun(
+      runId,
+      cancelInput({ usageDurationMs: 4_321, costInCents: 2.5 }),
+      { select: CANCEL_RUN_SELECT }
+    );
+    return { cancelled, run: await store.findRun({ id: runId }) };
+  }),
+  membershipCase(
+    "cancelRun on a completed run with a bulk action, then the run",
+    async (store, runId) => {
+      await completedRun(store, runId);
+      const cancelled = await store.cancelRun(runId, cancelInput({ bulkActionId: "bulk_1" }), {
+        select: CANCEL_RUN_SELECT,
+      });
+      const run = await store.findRun(
+        { id: runId },
+        { select: { status: true, completedAt: true, error: true, bulkActionGroupIds: true } }
+      );
+      return { cancelled, run };
+    }
+  ),
+  membershipCase(
+    "cancelRun for a run never created",
+    (store, runId) => store.cancelRun(runId, cancelInput(), { select: CANCEL_RUN_SELECT }),
+    { throws: true }
+  ),
+  ttlCase("expireRun on a run not parked, then the run and the latest", async (store, runId) => {
+    await notParkedWithBirth(store, runId);
+    const expired = await store.expireRun(runId, expireInput(runId), { select: EXPIRE_RUN_SELECT });
+    return {
+      expired,
+      run: await store.findRun({ id: runId }),
+      latest: await latestOf(store, runId),
+    };
+  }),
+  ttlCase("expireRun on a completed run, then the run and the latest", async (store, runId) => {
+    await completedRun(store, runId);
+    const expired = await store.expireRun(runId, expireInput(runId), { select: EXPIRE_RUN_SELECT });
+    return {
+      expired,
+      run: await store.findRun({ id: runId }),
+      latest: await latestOf(store, runId),
+    };
+  }),
+  ttlCase(
+    "expireRun for a run never created",
+    (store, runId) => store.expireRun(runId, expireInput(runId), { select: EXPIRE_RUN_SELECT }),
+    { throws: true }
+  ),
+  pendingVersionCase(
+    "parkPendingVersion on a run not parked, then the run",
+    async (store, runId) => {
+      await notParkedWithBirth(store, runId);
+      const parked = await store.parkPendingVersion(
+        runId,
+        { statusReason: "NO_DEPLOYMENT" },
+        { select: PARK_SELECT }
+      );
+      return { parked, run: await store.findRun({ id: runId }) };
+    }
+  ),
+  ...(
+    [
+      ["", undefined],
+      [
+        " with the pin fields",
+        {
+          lockedToVersionId: "worker_version_pin",
+          taskVersion: "20260301.3",
+          sdkVersion: "4.6.2",
+          cliVersion: "4.6.3",
+        },
+      ],
+      [" to DELAYED", { status: "DELAYED" }],
+    ] as const
+  ).map(([label, args]) =>
+    pendingVersionCase(
+      `promotePendingVersionRuns on a parked run${label}, then the run`,
+      async (store, runId) => {
+        await createdWithBirth(store, runId);
+        const promoted = await store.promotePendingVersionRuns(runId, args);
+        return { promoted, run: await store.findRun({ id: runId }) };
+      }
+    )
+  ),
+  pendingVersionCase(
+    "promotePendingVersionRuns on a run not parked, then the run",
+    async (store, runId) => {
+      await notParkedWithBirth(store, runId);
+      const promoted = await store.promotePendingVersionRuns(runId, { status: "PENDING" });
+      return { promoted, run: await store.findRun({ id: runId }) };
+    }
+  ),
+  pendingVersionCase(
+    "the promotion unit on a parked run, then the run and the latest",
+    async (store, runId) => {
+      await createdWithBirth(store, runId);
+      const value = await promotionUnit(store, runId);
+      return {
+        value,
+        run: await store.findRun({ id: runId }),
+        latest: await latestOf(store, runId),
+      };
+    }
+  ),
+  pendingVersionCase(
+    "the promotion unit on a run not parked, then the run and the latest",
+    async (store, runId) => {
+      await notParkedWithBirth(store, runId);
+      const value = await promotionUnit(store, runId);
+      return {
+        value,
+        run: await store.findRun({ id: runId }),
+        latest: await latestOf(store, runId),
+      };
+    }
+  ),
+  pendingVersionCase(
+    "expireParkedRun on a parked run, then the run and the latest",
+    async (store, runId) => {
+      await createdWithBirth(store, runId);
+      const expired = await store.expireParkedRun(runId, parkedExpireInput(runId));
+      return {
+        expired,
+        run: await store.findRun({ id: runId }),
+        latest: await latestOf(store, runId),
+      };
+    }
+  ),
+  pendingVersionCase(
+    "expireParkedRun on a run not parked, then the run and the latest",
+    async (store, runId) => {
+      await notParkedWithBirth(store, runId);
+      const expired = await store.expireParkedRun(runId, parkedExpireInput(runId));
+      return {
+        expired,
+        run: await store.findRun({ id: runId }),
+        latest: await latestOf(store, runId),
+      };
+    }
+  ),
+  pendingVersionCase(
+    "expireParkedRun twice with the same snapshot id, then the run and the latest",
+    async (store, runId) => {
+      await createdWithBirth(store, runId);
+      const first = await store.expireParkedRun(runId, parkedExpireInput(runId));
+      const second = await store.expireParkedRun(runId, parkedExpireInput(runId));
+      return {
+        first,
+        second,
+        run: await store.findRun({ id: runId }),
+        latest: await latestOf(store, runId),
+      };
+    }
+  ),
+  pendingVersionCase(
+    "parkPendingVersion for a run never created",
+    (store, runId) =>
+      store.parkPendingVersion(runId, { statusReason: "NO_DEPLOYMENT" }, { select: PARK_SELECT }),
+    { throws: true }
+  ),
+  pendingVersionCase("promotePendingVersionRuns for a run never created", (store, runId) =>
+    store.promotePendingVersionRuns(runId, { status: "PENDING" })
+  ),
+  pendingVersionCase("the promotion unit for a run never created", (store, runId) =>
+    promotionUnit(store, runId)
+  ),
+  pendingVersionCase("expireParkedRun for a run never created", (store, runId) =>
+    store.expireParkedRun(runId, parkedExpireInput(runId))
+  ),
   {
     name: "findRun for an unknown id with a select naming runtimeEnvironment",
     group: "Reads by id",
@@ -1451,6 +2775,328 @@ const DIFFERENTIAL_CASES: DifferentialCase[] = [
         store.findRun({ friendlyId: runId }, { select: { id: true, runtimeEnvironment: true } })
       ),
   },
+  {
+    name: "one run through every root write, then the runs that end otherwise",
+    group: "Root sequence",
+    run: rootSequence,
+  },
+  delayCase("createRun delayed, then the run and the latest", async (store, runId) => {
+    await delayedWithBirth(store, runId);
+    return { run: await store.findRun({ id: runId }), latest: await latestOf(store, runId) };
+  }),
+  delayCase("rescheduleRun with the delay only, then the run", async (store, runId) => {
+    await delayedWithBirth(store, runId);
+    const rescheduled = await store.rescheduleRun(runId, { delayUntil: snapshotAt(40) });
+    return { rescheduled, run: await store.findRun({ id: runId }) };
+  }),
+  delayCase("rescheduleRun with the queue timestamp, then the run", async (store, runId) => {
+    await delayedWithBirth(store, runId);
+    const rescheduled = await store.rescheduleRun(runId, {
+      delayUntil: snapshotAt(40),
+      queueTimestamp: snapshotAt(41),
+    });
+    return { rescheduled, run: await store.findRun({ id: runId }) };
+  }),
+  delayCase("rescheduleRun with a snapshot, then the run and the latest", async (store, runId) => {
+    await delayedWithBirth(store, runId);
+    const rescheduled = await store.rescheduleRun(runId, {
+      delayUntil: snapshotAt(40),
+      queueTimestamp: snapshotAt(40),
+      snapshot: rescheduleSnapshot(runId),
+    });
+    return {
+      rescheduled,
+      run: await store.findRun({ id: runId }),
+      latest: await latestOf(store, runId),
+    };
+  }),
+  delayCase(
+    "rescheduleRun of a parked run with a snapshot, then the latest",
+    async (store, runId) => {
+      await createdWithBirth(store, runId);
+      const rescheduled = await store.rescheduleRun(runId, {
+        delayUntil: snapshotAt(40),
+        snapshot: rescheduleSnapshot(runId, {
+          executionStatus: "RUN_CREATED",
+          runStatus: "PENDING_VERSION",
+          description: "Parked run was rescheduled to a future date",
+        }),
+      });
+      return { rescheduled, latest: await latestOf(store, runId) };
+    }
+  ),
+  delayCase("enqueueDelayedRun of a delayed run, then the run", async (store, runId) => {
+    await delayedWithBirth(store, runId);
+    const enqueued = await store.enqueueDelayedRun(runId, { queuedAt: snapshotAt(31) });
+    return { enqueued, run: await store.findRun({ id: runId }) };
+  }),
+  delayCase(
+    "rescheduleRun for a run never created",
+    (store, runId) =>
+      store.rescheduleRun(runId, {
+        delayUntil: snapshotAt(40),
+        snapshot: rescheduleSnapshot(runId),
+      }),
+    { throws: true }
+  ),
+  delayCase(
+    "enqueueDelayedRun for a run never created",
+    (store, runId) => store.enqueueDelayedRun(runId, { queuedAt: snapshotAt(31) }),
+    { throws: true }
+  ),
+  debounceCase("createRun debounced and delayed, then the run", async (store, runId) => {
+    await delayedWithBirth(store, runId, DEBOUNCE_DATA as Partial<CreateRunData>);
+    return store.findRun({ id: runId });
+  }),
+  ...(
+    [
+      ["the payload only", { payload: '{"second":true}', payloadType: "application/json" }],
+      [
+        "every field",
+        {
+          payload: '{"second":true}',
+          payloadType: "application/json",
+          metadata: '{"meta":2}',
+          metadataType: "application/json",
+          maxAttempts: 7,
+          maxDurationInSeconds: 120,
+          machinePreset: "large-1x",
+          runTags: ["tag-c", "tag-d"],
+        },
+      ],
+      [
+        "new tags",
+        { payload: '{"create":true}', payloadType: "application/super+json", runTags: ["new-tag"] },
+      ],
+    ] as const
+  ).map(([label, data]) =>
+    debounceCase(`rewriteDebouncedRun with ${label}, then the run`, async (store, runId) => {
+      await delayedWithBirth(store, runId, DEBOUNCE_DATA as Partial<CreateRunData>);
+      const rewritten = await store.rewriteDebouncedRun(runId, { ...data } as never);
+      return { rewritten, run: await store.findRun({ id: runId }) };
+    })
+  ),
+  debounceCase("rewriteDebouncedRun of a completed run, then the run", async (store, runId) => {
+    await completedRun(store, runId);
+    const rewritten = await store.rewriteDebouncedRun(runId, {
+      payload: '{"second":true}',
+      payloadType: "application/json",
+    });
+    return { rewritten, run: await store.findRun({ id: runId }) };
+  }),
+  debounceCase(
+    "rewriteDebouncedRun for a run never created",
+    (store, runId) =>
+      store.rewriteDebouncedRun(runId, { payload: "{}", payloadType: "application/json" }),
+    { throws: true }
+  ),
+  keyCase("createRun keyed, then the run", async (store, runId) => {
+    await createdWithBirth(store, runId, keyedData(runId));
+    return store.findRun({ id: runId });
+  }),
+  keyCase("clearIdempotencyKey by id with the run's key, then the key", async (store, runId) => {
+    await createdWithBirth(store, runId, keyedData(runId));
+    const cleared = await store.clearIdempotencyKey({
+      byId: { runId, idempotencyKey: `key_${runId}` },
+    });
+    return { cleared, key: await keyRead(store, runId) };
+  }),
+  keyCase("clearIdempotencyKey by id with another key, then the run", async (store, runId) => {
+    await createdWithBirth(store, runId, keyedData(runId));
+    const cleared = await store.clearIdempotencyKey({
+      byId: { runId, idempotencyKey: "key_other" },
+    });
+    return { cleared, run: await store.findRun({ id: runId }) };
+  }),
+  keyCase(
+    "clearIdempotencyKey by public ids of two keyed runs, one never created and one without the prefix, then the keys",
+    async (store, runId) => {
+      const first = relatedRunId(runId, 1);
+      const second = relatedRunId(runId, 2);
+      await relatedRun(store, runId, 1, keyedData(first));
+      await relatedRun(store, runId, 2, keyedData(second));
+      const cleared = await store.clearIdempotencyKey({
+        byFriendlyIds: [
+          `run_${first}`,
+          `run_${second}`,
+          `run_${relatedRunId(runId, 3)}`,
+          relatedRunId(runId, 1),
+        ],
+      });
+      return {
+        cleared,
+        first: await keyRead(store, first),
+        second: await keyRead(store, second),
+      };
+    }
+  ),
+  keyCase(
+    "clearIdempotencyKey by public ids of a run whose key is already removed, then the run",
+    async (store, runId) => {
+      await createdWithBirth(store, runId);
+      const cleared = await store.clearIdempotencyKey({ byFriendlyIds: [`run_${runId}`] });
+      return { cleared, run: await store.findRun({ id: runId }) };
+    }
+  ),
+  keyCase(
+    "clearIdempotencyKey by id of a completed keyed run, then the key",
+    async (store, runId) => {
+      await completedRun(store, runId, keyedData(runId));
+      const cleared = await store.clearIdempotencyKey({
+        byId: { runId, idempotencyKey: `key_${runId}` },
+      });
+      return { cleared, key: await keyRead(store, runId) };
+    }
+  ),
+  keyCase(
+    "clearIdempotencyKey by public ids of a completed keyed run, then the key",
+    async (store, runId) => {
+      await completedRun(store, runId, keyedData(runId));
+      const cleared = await store.clearIdempotencyKey({ byFriendlyIds: [`run_${runId}`] });
+      return { cleared, key: await keyRead(store, runId) };
+    }
+  ),
+  keyCase("clearIdempotencyKey by id for a run never created", (store, runId) =>
+    store.clearIdempotencyKey({ byId: { runId, idempotencyKey: `key_${runId}` } })
+  ),
+  keyCase("clearIdempotencyKey by public ids for a run never created", (store, runId) =>
+    store.clearIdempotencyKey({ byFriendlyIds: [`run_${runId}`] })
+  ),
+  spawnedCase("findRun of a grandchild with its parent and root included", async (store, runId) => {
+    const { grandchild } = await familyOf(store, runId);
+    return store.findRun(
+      { id: grandchild },
+      { include: { parentTaskRun: true, rootTaskRun: true } }
+    );
+  }),
+  ...(
+    [
+      ["the run retrieve API's", API_RETRIEVE_RUN_SELECT],
+      ["the span presenter's", SPAN_PRESENTER_SELECT],
+      ["the run presenter's", RUN_PRESENTER_SELECT],
+      ["the metadata update's", UPDATE_METADATA_SELECT],
+      ["the target stream route's", TARGET_STREAM_SELECT],
+      ["the append stream route's", APPEND_STREAM_SELECT],
+      ["the run inspector's", RUN_INSPECTOR_SELECT],
+    ] as const
+  ).map(([caller, select]) =>
+    spawnedCase(`findRun of a child with ${caller} select`, async (store, runId) => {
+      const { child } = await familyOf(store, runId);
+      return withSortedChildren(await store.findRun({ id: child }, { select }));
+    })
+  ),
+  spawnedCase(
+    "findRun of a root with two children, the run retrieve API's select",
+    async (store, runId) => {
+      await familyOf(store, runId);
+      await relatedRun(store, runId, 3, childData(runId, runId, 1));
+      return withSortedChildren(
+        await store.findRun({ id: runId }, { select: API_RETRIEVE_RUN_SELECT })
+      );
+    }
+  ),
+  spawnedCase(
+    "findRunsByIds of a child and a grandchild with their parents",
+    async (store, runId) => {
+      const { child, grandchild } = await familyOf(store, runId);
+      return entriesByKey(
+        await store.findRunsByIds([child, grandchild], {
+          select: { id: true, parentTaskRun: { select: { id: true, depth: true } } },
+        })
+      );
+    }
+  ),
+  spawnedCase("findRuns by parent run id, newest first, two of three", async (store, runId) => {
+    await createdRoot(store, runId);
+    for (const [n, time] of [
+      [1, "10:00:02.000"],
+      [2, "10:00:03.000"],
+      [3, "10:00:01.000"],
+    ] as const) {
+      await relatedRun(store, runId, n, { ...childData(runId, runId, 1), createdAt: at(time) });
+    }
+    return store.findRuns({
+      where: { parentTaskRunId: runId },
+      orderBy: { createdAt: "desc" },
+      take: 2,
+    });
+  }),
+  spawnedCase("findRuns by parent run id and status", async (store, runId) => {
+    await createdRoot(store, runId);
+    await relatedRun(store, runId, 1, { ...childData(runId, runId, 1), status: "PENDING" });
+    await relatedRun(store, runId, 2, childData(runId, runId, 1));
+    return store.findRuns({ where: { parentTaskRunId: runId, status: "PENDING" } });
+  }),
+  spawnedCase("findRun by parent run id", async (store, runId) => {
+    const { child } = await familyOf(store, runId);
+    return store.findRun({ parentTaskRunId: child });
+  }),
+  spawnedCase("findRuns by a parent run id with no child", async (store, runId) => {
+    const { grandchild } = await familyOf(store, runId);
+    return store.findRuns({ where: { parentTaskRunId: grandchild } });
+  }),
+  spawnedCase("cancelRun of a root with two children, then the children", async (store, runId) => {
+    await createdRoot(store, runId);
+    const first = await relatedRun(store, runId, 1, childData(runId, runId, 1));
+    const second = await relatedRun(store, runId, 2, childData(runId, runId, 1));
+    const cancelled = await store.cancelRun(runId, cancelInput(), { select: CANCEL_RUN_SELECT });
+    return {
+      cancelled: withSortedChildren(cancelled),
+      children: [await store.findRun({ id: first }), await store.findRun({ id: second })],
+    };
+  }),
+  spawnedCase(
+    "createFailedRun of a child, then its parent's children and its parent",
+    async (store, runId) => {
+      await createdRoot(store, runId);
+      const failed = relatedRunId(runId, 1);
+      await createdFailed(store, runId, failed, childData(runId, runId, 1));
+      const parent = await store.findRun(
+        { id: runId },
+        { select: { id: true, childRuns: { select: { id: true, status: true } } } }
+      );
+      const child = await store.findRun(
+        { id: failed },
+        { select: { parentTaskRun: { select: { friendlyId: true } } } }
+      );
+      return { parent: withSortedChildren(parent), child };
+    }
+  ),
+  batchCase(
+    "findRuns by batch id and environment, the batch completion's read",
+    async (store, runId) => {
+      const batchId = `batch_${runId}`;
+      const otherBatchId = `batch_other_${runId}`;
+      await createdBatch(store, runId, batchId);
+      await relatedRun(store, runId, 1, { batchId });
+      await relatedRun(store, runId, 2, { batchId });
+      await createdBatch(store, runId, otherBatchId);
+      await relatedRun(store, runId, 3, { batchId: otherBatchId });
+      return sortedById(await store.findRuns(batchCompletionRead(runId, batchId)));
+    }
+  ),
+  batchCase(
+    "findRuns by batch id and environment, a batch with no member",
+    async (store, runId) => {
+      await createdBatch(store, runId, `batch_${runId}`);
+      return store.findRuns(batchCompletionRead(runId, `batch_${runId}`));
+    }
+  ),
+  batchCase(
+    "createFailedRun of a batch member, then the batch completion's read",
+    async (store, runId) => {
+      const batchId = `batch_${runId}`;
+      await createdBatch(store, runId, batchId);
+      await createdFailed(store, runId, relatedRunId(runId, 1), { batchId });
+      return sortedById(await store.findRuns(batchCompletionRead(runId, batchId)));
+    }
+  ),
+  batchCase("findRun by batch id and environment", async (store, runId) => {
+    const batchId = `batch_${runId}`;
+    await createdBatch(store, runId, batchId);
+    await relatedRun(store, runId, 1, { batchId });
+    return store.findRun({ batchId, runtimeEnvironmentId: `env_${runId}` });
+  }),
 ];
 
 async function startActiveRunCluster(): Promise<{ cluster: LocalRedisCluster; client: Cluster }> {

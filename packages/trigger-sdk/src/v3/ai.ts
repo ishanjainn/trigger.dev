@@ -149,6 +149,7 @@ import {
   type InferChatUIMessage,
   type InferChatUIMessageFromTools,
   BACKGROUND_INJECTION_TYPE,
+  DEFAULT_BASE_URL,
   PENDING_MESSAGE_INJECTED_TYPE,
   upsertIncomingMessage,
   chatRunTags,
@@ -3911,6 +3912,30 @@ const chatObserverClaimedSeqNumsKey = locals.create<
 >("chat.customAgent.observerClaims");
 /** @internal Marks the root run created by `chat.customAgent()`. */
 const chatCustomAgentRunKey = locals.create<boolean>("chat.customAgentRun");
+/**
+ * @internal Marks a run of an agent declared with `sandbox`. Its run token can't close its
+ * session, so `chat.close()` fails before writing the close record.
+ */
+const chatSandboxedRunKey = locals.create<boolean>("chat.sandboxedRun");
+
+/** A sandboxed agent's run token can't read environment signals, which mid-turn following needs. */
+function assertSandboxAllowsVersionSkew(
+  policy: ChatVersionSkewPolicy | undefined,
+  sandboxed: boolean,
+  where: string
+): void {
+  if (sandboxed && policy === "follow-mid-turn") {
+    throw new Error(
+      `${where} sets \`sandbox\` and \`versionSkew: "follow-mid-turn"\`. ` +
+        'A sandboxed agent can\'t listen for environment signals; use "follow" or "hold".'
+    );
+  }
+}
+
+/** True when an agent's `sandbox` option is on. */
+function sandboxEnabled({ sandbox }: Pick<TaskOptions<string>, "sandbox">): boolean {
+  return sandbox !== undefined && sandbox !== false;
+}
 /** @internal Number of active `chat.createSession()` iterators in this run. */
 const chatActiveSessionIteratorsKey = locals.create<number>("chat.createSession.activeIterators");
 const chatPrepareMessagesKey =
@@ -9786,6 +9811,7 @@ function chatCustomAgent<
     ...restOptions
   } = options;
   const parseClientData = clientDataSchema ? getSchemaParseFn(clientDataSchema) : undefined;
+  const sandboxed = sandboxEnabled(options);
   const parseClientDataSync = clientDataSchema
     ? getChatCustomAgentSyncSchemaParseFn(clientDataSchema)
     : undefined;
@@ -9817,6 +9843,7 @@ function chatCustomAgent<
       locals.set(chatExternalIdKey, payload.chatId);
       locals.set(chatAgentRunContextKey, runOptions.ctx);
       locals.set(chatCustomAgentRunKey, true);
+      locals.set(chatSandboxedRunKey, sandboxed);
       if (parseClientData && parseClientDataSync) {
         locals.set(chatCustomAgentClientDataParserKey, {
           parse: parseClientData,
@@ -10002,6 +10029,9 @@ function chatAgent<
     ...restOptions
   } = options;
 
+  const sandboxed = sandboxEnabled(options);
+  assertSandboxAllowsVersionSkew(versionSkew, sandboxed, `chat.agent: "${options.id}"`);
+
   const recordUserMessage = telemetryOptions?.recordUserMessage ?? true;
   const recordClientData = telemetryOptions?.recordClientData ?? true;
 
@@ -10049,6 +10079,7 @@ function chatAgent<
       payload = sanitizeClientWirePayload(payload);
       locals.set(chatAgentRunContextKey, ctx);
       locals.set(chatCustomAgentRunKey, false);
+      locals.set(chatSandboxedRunKey, sandboxed);
 
       // On AI SDK 7, register the `@ai-sdk/otel` integration (once per process)
       // so `experimental_telemetry` spans flow into the run trace. Awaited here
@@ -15919,6 +15950,12 @@ function close(options?: { reason?: string }): void {
       "chat.close() can only be called from inside a chat.agent() or chat.customAgent() run"
     );
   }
+  if (locals.get(chatSandboxedRunKey)) {
+    throw new Error(
+      "chat.close() is not available in a sandboxed agent. Call chat.endRun() to exit this run, " +
+        "and close the session from your backend."
+    );
+  }
 
   // Bound the reason once, here. It goes out on S2 record headers as well as
   // the close API, and an oversized value would fail the turn-complete write
@@ -17166,6 +17203,11 @@ function createChatSession<TClientData = unknown>(
   } = options;
 
   const idleTimeoutInSeconds = sessionIdleTimeoutOpt ?? 30;
+  assertSandboxAllowsVersionSkew(
+    sessionVersionSkew,
+    locals.get(chatSandboxedRunKey) === true,
+    "chat.createSession()"
+  );
 
   return {
     [Symbol.asyncIterator]() {
@@ -18318,7 +18360,7 @@ function resolveChatStartBaseURL(
   chatId: string,
   option: string | ChatStartSessionBaseURLResolver | undefined
 ): string {
-  const fallback = apiClientManager.baseURL ?? "https://api.trigger.dev";
+  const fallback = apiClientManager.baseURL ?? DEFAULT_BASE_URL;
   const raw = typeof option === "function" ? option({ endpoint, chatId }) : (option ?? fallback);
   return raw.replace(/\/$/, "");
 }

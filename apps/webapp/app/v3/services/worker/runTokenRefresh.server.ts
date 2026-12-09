@@ -13,12 +13,9 @@ import {
   type RunTokenRefreshTrigger,
 } from "@trigger.dev/core/v3/workers";
 import type { PrismaClientOrTransaction } from "~/db.server";
-import { env } from "~/env.server";
 import { logger } from "~/services/logger.server";
 import { mintRunToken, runTokenInjectionEnabled } from "~/services/oidc/runToken.server";
-import { rootKeyInjectionDisabled } from "./rootKeyInjectionPolicy.server";
 import { singleton } from "~/utils/singleton";
-import { isPlainFlagObject } from "~/v3/featureFlags";
 import { pinnedRunPolicy, runTokenScopes, type PinnedRunPolicy } from "./runExecutionPolicy.server";
 
 // Statuses in which the heartbeating runner still owns a live attempt, including the restore
@@ -88,37 +85,42 @@ export type RunTokenRefreshRequest = {
   environmentId?: string;
   /** Run claim of a verified sandbox token, when the supervisor forwarded one. */
   sandboxRunId?: string;
+  /** The supervisor holds the run's binding without a token, e.g. after it restarted. */
+  needsRunToken?: boolean;
   findRun: FindRunForRefresh;
   replica: PrismaClientOrTransaction;
   now?: Date;
 };
 
 /**
- * Records the runner's installed-token telemetry and, only when its token is due, mints a
- * replacement. Identity comes from the run's server-side state, never from the runner's token.
+ * Records the runner's installed-token telemetry and, only when its token is due or the supervisor
+ * needs one, mints a replacement. Identity comes from the run's server-side state, never from the
+ * runner's token.
  */
 export async function refreshRunTokenOnHeartbeat(
   request: RunTokenRefreshRequest
 ): Promise<string | undefined> {
   const { report } = request;
-  if (!report) return undefined;
+  let due = false;
+  if (report) {
+    const remainingSeconds = report.expiresAt - (request.now ?? new Date()).getTime() / 1_000;
+    // OTel JS drops negative histogram values; zero stands for expired.
+    telemetry.remainingLifetime.record(Math.max(0, remainingSeconds), { trigger: report.trigger });
 
-  const { trigger } = report;
-  const remainingSeconds = report.expiresAt - (request.now ?? new Date()).getTime() / 1_000;
-  // OTel JS drops negative histogram values; zero stands for expired.
-  telemetry.remainingLifetime.record(Math.max(0, remainingSeconds), { trigger });
-
-  if (report.installation) {
-    const { installation } = report;
-    telemetry.installations.add(1, {
-      trigger: installation.trigger,
-      result: installation.result,
-      reason: installation.result === "success" ? "none" : installation.reason,
-    });
+    if (report.installation) {
+      const { installation } = report;
+      telemetry.installations.add(1, {
+        trigger: installation.trigger,
+        result: installation.result,
+        reason: installation.result === "success" ? "none" : installation.reason,
+      });
+    }
+    due = remainingSeconds <= RUN_TOKEN_REFRESH_BEFORE_EXPIRY_SECONDS;
   }
 
-  if (remainingSeconds > RUN_TOKEN_REFRESH_BEFORE_EXPIRY_SECONDS) return undefined;
+  if (!due && !request.needsRunToken) return undefined;
 
+  const trigger = report?.trigger ?? "heartbeat";
   const outcome = await issue(request, trigger);
   telemetry.issued.add(1, { trigger, result: outcome.result, reason: outcome.reason });
   return outcome.result === "success" ? outcome.token : undefined;
@@ -181,7 +183,7 @@ async function issue(
   }: RunTokenRefreshRequest,
   trigger: RunTokenRefreshTrigger
 ): Promise<IssueOutcome> {
-  if (!env.RUN_TOKEN_ISSUER_URL) return { result: "skipped", reason: "injection_disabled" };
+  if (!runTokenInjectionEnabled()) return { result: "skipped", reason: "injection_disabled" };
   // Legacy workload calls carry no verified tenant scope, even in enforcement mode.
   if (!environmentId) return { result: "skipped", reason: "identity_mismatch" };
 
@@ -210,21 +212,11 @@ async function issue(
     return { result: "skipped", reason: "identity_mismatch" };
   }
 
-  const { environment, taskIdentifier, deploymentFriendlyId, pinned, requiresRunToken } = identity;
+  const { environment, taskIdentifier, deploymentFriendlyId, pinned } = identity;
   // A policy run's token is only refreshed for the sandbox runner created for that run.
   if (pinned && sandboxRunId !== run.friendlyId) {
     return { result: "skipped", reason: "identity_mismatch" };
   }
-  // An attempt started without a root key must keep renewing even if the setting changes.
-  if (
-    !pinned &&
-    !requiresRunToken &&
-    !rootKeyInjectionDisabled(environment) &&
-    !runTokenInjectionEnabled(environment.organization.featureFlags)
-  ) {
-    return { result: "skipped", reason: "injection_disabled" };
-  }
-
   try {
     const token = await mintRunToken({
       organizationId: environment.organizationId,
@@ -265,10 +257,6 @@ async function loadIdentity(
         type: true,
         organizationId: true,
         projectId: true,
-        project: { select: { rootKeyInjectionDisabledAt: true } },
-        rootKeyInjectionDisabledAt: true,
-        parentEnvironment: { select: { rootKeyInjectionDisabledAt: true } },
-        organization: { select: { featureFlags: true } },
       },
     }),
     run.lockedById
@@ -285,7 +273,5 @@ async function loadIdentity(
     taskIdentifier: run.taskIdentifier,
     deploymentFriendlyId: lockedTask?.worker.deployment?.friendlyId,
     pinned: pinnedRunPolicy(run.annotations),
-    requiresRunToken:
-      isPlainFlagObject(run.annotations) && run.annotations.requiresRunToken === true,
   };
 }

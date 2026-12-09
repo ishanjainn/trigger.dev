@@ -64,12 +64,8 @@ afterAll(async () => {
   vi.unstubAllEnvs();
 });
 
-async function seedExecutingRun({ injection = true } = {}) {
-  const { environment, organization } = await seedTestEnvironment(database.prisma);
-  await database.prisma.organization.update({
-    where: { id: organization.id },
-    data: { featureFlags: { runTokenInjection: injection } },
-  });
+async function seedExecutingRun() {
+  const { environment } = await seedTestEnvironment(database.prisma);
   const { run, runFriendlyId } = await seedTestRun(database.prisma, {
     environmentId: environment.id,
     projectId: environment.projectId,
@@ -166,6 +162,30 @@ describe("refreshRunTokenOnHeartbeat", () => {
     ).resolves.toBeUndefined();
   });
 
+  // Catches: a supervisor that restarted holding a binding without a token, unable to suspend
+  // the run until the runner's own token is due.
+  it("issues a token when the supervisor needs one, whatever the runner reports", async () => {
+    const seeded = await seedExecutingRun();
+
+    for (const report of [
+      undefined,
+      {
+        expiresAt: Math.floor(Date.now() / 1_000) + ONE_HOUR_SECONDS,
+        trigger: "heartbeat" as const,
+      },
+    ]) {
+      const token = await refresh.refreshRunTokenOnHeartbeat(
+        request(seeded, 0, { report, needsRunToken: true })
+      );
+      expect(decodeJwt(token!)).toMatchObject({ run_id: seeded.runFriendlyId, attempt: 2 });
+    }
+    await expect(
+      refresh.refreshRunTokenOnHeartbeat(
+        request(seeded, 0, { needsRunToken: true, snapshotFriendlyId: "snapshot_old" })
+      )
+    ).resolves.toBeUndefined();
+  });
+
   it("refuses unscoped refreshes without reading or signing for the named run", async () => {
     const seeded = await seedExecutingRun();
     const before = await issuedCount({ result: "skipped", reason: "identity_mismatch" });
@@ -181,14 +201,13 @@ describe("refreshRunTokenOnHeartbeat", () => {
     expect(await issuedCount({ result: "skipped", reason: "identity_mismatch" })).toBe(before + 1);
   });
 
-  it("refuses stale snapshots, other environments and orgs with injection turned off", async () => {
+  it("refuses stale snapshots and other environments", async () => {
     const seeded = await seedExecutingRun();
-    const disabled = await seedExecutingRun({ injection: false });
+    const other = await seedExecutingRun();
 
     for (const [req, reason] of [
       [request(seeded, 0, { snapshotFriendlyId: "snapshot_old" }), "stale_snapshot"],
-      [request(seeded, 0, { environmentId: disabled.environment.id }), "identity_mismatch"],
-      [request(disabled, 0), "injection_disabled"],
+      [request(seeded, 0, { environmentId: other.environment.id }), "identity_mismatch"],
     ] as const) {
       const before = await issuedCount({ result: "skipped", reason });
       await expect(refresh.refreshRunTokenOnHeartbeat(req)).resolves.toBeUndefined();
@@ -198,7 +217,7 @@ describe("refreshRunTokenOnHeartbeat", () => {
 
   // Catches: a standard runner holding a sandbox run's ids getting that run's scoped token.
   it("refreshes a policy run's token only for its own sandbox runner", async () => {
-    const seeded = await seedExecutingRun({ injection: false });
+    const seeded = await seedExecutingRun();
     await database.prisma.taskRun.update({
       where: { id: seeded.run.id },
       data: {

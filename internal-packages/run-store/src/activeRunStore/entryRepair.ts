@@ -2,13 +2,15 @@
  * The repair reader of the active run store's entries. Every create lists its run in the
  * partition's unsettled stream in the same script as the record, and settles that stream entry once
  * the run's entries are written. An entry the create did not settle (an entry write failed, or the
- * process stopped between the record and the entries) is read here: the reader reads the run's
- * record on the primary, writes the entries from it and settles the stream entry.
+ * process stopped between the record and the entries) is read here once it has been pending for
+ * `minIdleMs`: the reader reads the run's record on the primary, writes the entries from it and
+ * settles the stream entry. An entry is never repaired the tick it is delivered, so the reader does
+ * not write or settle a run whose create may still be writing its entries.
  *
  * A copy in shape of the snapshot store's recovery sweep (`PendingIndex`,
  * `PendingRecoveryWorker.processPartition` and `RecoverySweeper`): one fleet-wide lease, a consumer
- * group per partition stream made once by the holder, `XAUTOCLAIM` with a per-partition cursor and
- * then `XREADGROUP`, and every outcome but a retry settled. Its caller drives `tick()` on an
+ * group per partition stream made once by the holder, `XREADGROUP` and then `XAUTOCLAIM` with a
+ * per-partition cursor, and every outcome but a retry settled. Its caller drives `tick()` on an
  * interval and calls `stop()` on shutdown. It reads no flag and starts nothing on its own.
  */
 import type { RedisClient } from "@internal/redis";
@@ -47,7 +49,10 @@ export type ActiveRunRepairSweeperOptions = {
   owner: string;
   leaseTtlMs: number;
   logger?: Logger;
-  /** How long a delivered entry stays pending before another tick reclaims it. */
+  /**
+   * How long a delivered entry stays pending before a tick reclaims and repairs it. Only reclaimed
+   * entries are repaired, so this is also how long a create has to settle its own entry.
+   */
   minIdleMs?: number;
 };
 
@@ -68,9 +73,10 @@ export class ActiveRunRepairSweeper {
   readonly #minIdleMs: number;
   // One in-memory XAUTOCLAIM cursor per partition, so a long pending list is swept in windows.
   readonly #cursors = new Map<number, string>();
+  // The partitions whose consumer group this sweeper has made (or found made).
+  readonly #groupsEnsured = new Set<number>();
   // The tick in flight, which stop() waits for before it releases the lease.
   #current: Promise<{ skipped: boolean; outcomes: ActiveRunRepairOutcome[] }> | undefined;
-  #groupsEnsured = false;
   #stopped = false;
 
   constructor(options: ActiveRunRepairSweeperOptions) {
@@ -123,34 +129,52 @@ export class ActiveRunRepairSweeper {
       if (!(await holdLease(partition === 0))) {
         return { skipped: partition === 0, outcomes };
       }
-      if (!this.#groupsEnsured) {
-        await this.#ensureAllGroups();
-        this.#groupsEnsured = true;
-        // Making the groups can outlast the lease: check it again before reading.
+      if (!this.#groupsEnsured.has(partition)) {
+        // Inside the partition's own handler: a shard that refuses the group creation stops only
+        // its own partitions, and the next tick tries them again.
+        try {
+          await this.#ensureGroup(partition);
+          this.#groupsEnsured.add(partition);
+        } catch (error) {
+          this.#partitionNotRead(partition, error);
+          continue;
+        }
+        // Making the group can outlast the lease: check it again before reading.
         if (!(await holdLease(false))) return { skipped: partition === 0, outcomes };
       }
       try {
         outcomes.push(...(await this.#processPartition(partition)));
       } catch (error) {
-        this.#logger.warn("ActiveRunRepairSweeper could not read a partition", {
-          partition,
-          error: error instanceof Error ? error.message : String(error),
-        });
+        this.#partitionNotRead(partition, error);
       }
     }
     return { skipped: false, outcomes };
   }
 
+  #partitionNotRead(partition: number, error: unknown): void {
+    this.#logger.warn("ActiveRunRepairSweeper could not read a partition", {
+      partition,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+
   async #processPartition(partition: number): Promise<ActiveRunRepairOutcome[]> {
+    // Delivered now, repaired only once idle past minIdleMs: a create still writing its entries
+    // settles its own entry first.
+    await this.#readGroup(partition);
     const reclaimed = await this.#autoclaim(partition, this.#cursors.get(partition) ?? "0");
     this.#cursors.set(partition, reclaimed.cursor);
-    const fresh = await this.#readGroup(partition);
     const outcomes: ActiveRunRepairOutcome[] = [];
-    for (const entry of [...reclaimed.entries, ...fresh]) {
+    for (const entry of reclaimed.entries) {
       const outcome = await this.#repair(entry);
       // A retry stays pending, so it is delivered again.
       if (outcome.kind !== "retry") {
-        await settleUnsettledRun({ client: this.#client }, partition, entry.id);
+        await settleUnsettledRun(
+          { client: this.#client },
+          partition,
+          entry.id,
+          entry.fields.runId ?? ""
+        );
       }
       outcomes.push(outcome);
     }
@@ -176,19 +200,17 @@ export class ActiveRunRepairSweeper {
   }
 
   // The group starts at `0`, so a reader that starts after runs were listed reads them all.
-  async #ensureAllGroups(): Promise<void> {
-    for (let partition = 0; partition < PENDING_PARTITION_COUNT; partition++) {
-      try {
-        await this.#client.eval(
-          CREATE_REPAIR_GROUP_LUA,
-          1,
-          activeRunUnsettledStreamKey(partition),
-          ACTIVE_RUN_REPAIR_GROUP
-        );
-      } catch (error) {
-        if (error instanceof Error && error.message.includes("BUSYGROUP")) continue;
-        throw error;
-      }
+  async #ensureGroup(partition: number): Promise<void> {
+    try {
+      await this.#client.eval(
+        CREATE_REPAIR_GROUP_LUA,
+        1,
+        activeRunUnsettledStreamKey(partition),
+        ACTIVE_RUN_REPAIR_GROUP
+      );
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("BUSYGROUP")) return;
+      throw error;
     }
   }
 

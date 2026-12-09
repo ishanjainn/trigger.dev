@@ -599,10 +599,6 @@ const EnvironmentSchema = z
     // Global default for internalApiOriginEnabled when an org hasn't set it.
     INTERNAL_API_ORIGIN_ENABLED: z.string().default("0"),
     STREAM_ORIGIN: z.string().optional(),
-    ELECTRIC_ORIGIN: z.string().default("http://localhost:3060"),
-    // A comma separated list of electric origins to shard into different electric instances by environmentId
-    // example: "http://localhost:3060,http://localhost:3061,http://localhost:3062"
-    ELECTRIC_ORIGIN_SHARDS: z.string().optional(),
     APP_ENV: z.string().default(process.env.NODE_ENV),
     SERVICE_NAME: z.string().default("trigger.dev webapp"),
     SENTRY_DSN: z.string().optional(),
@@ -815,11 +811,7 @@ const EnvironmentSchema = z
       .int()
       .default(24 * 60 * 60 * 1000), // 1 day in milliseconds
 
-    // Master switch for the native realtime backend; off = Electric serves everything, publishes no-op.
-    REALTIME_BACKEND_NATIVE_ENABLED: z.string().default("0"),
-    // Default backend when an org has no `realtimeBackend` override and no global flag row is set.
-    REALTIME_BACKEND_DEFAULT: z.enum(["electric", "native", "shadow"]).default("electric"),
-    // Live long-poll backstop hold (ms); matches Electric's ~20s cadence.
+    // Live long-poll backstop hold (ms).
     REALTIME_BACKEND_NATIVE_LIVE_POLL_TIMEOUT_MS: z.coerce.number().int().default(20_000),
     // Jitter ratio on the live-poll hold (0.15 = ±15%) to avoid synchronized refetch herds.
     REALTIME_BACKEND_NATIVE_LIVE_POLL_JITTER_RATIO: z.coerce.number().default(0.15),
@@ -852,9 +844,6 @@ const EnvironmentSchema = z
     // TTL/size of the single-run read-through cache that collapses duplicate refetch bursts.
     REALTIME_BACKEND_NATIVE_RUN_CACHE_TTL_MS: z.coerce.number().int().default(250),
     REALTIME_BACKEND_NATIVE_RUN_CACHE_MAX_ENTRIES: z.coerce.number().int().default(5_000),
-    // TTL/size of the per-org realtimeBackend flag cache used to pick the serving backend.
-    REALTIME_BACKEND_FLAG_CACHE_TTL_MS: z.coerce.number().int().default(30_000),
-    REALTIME_BACKEND_FLAG_CACHE_MAX_ENTRIES: z.coerce.number().int().default(50_000),
     REALTIME_BACKEND_NATIVE_RUN_READS_FROM_PRIMARY: z.string().default("0"),
     // "1" enables the read-your-writes gate: wake hydrates wait out the measured replica lag
     // (anchored to the change record's updatedAtMs) and stale reads are retried.
@@ -1122,6 +1111,8 @@ const EnvironmentSchema = z
     TEMPLATE_BUILDER_DEPLOY_SNAPSHOTS: BoolEnvWithDefault(false),
 
     DEPLOY_IMAGE_PLATFORM: z.string().default("linux/amd64"),
+    // How CLI deploys build when the build server is configured.
+    DEPLOY_BUILD_PATH: z.enum(["depot", "native", "native_local_bundle"]).default("depot"),
     DEPLOY_BASE_IMAGES: z
       .string()
       .optional()
@@ -1630,6 +1621,8 @@ const EnvironmentSchema = z
     RUN_ENGINE_CONCURRENCY_SWEEPER_SCAN_COUNT: OptionalLimitEnv,
     /** Fallback for the strandedRunReclaimEnabled global flag. Off unless "1". */
     RUN_ENGINE_STRANDED_RUN_RECLAIM_ENABLED: z.string().default("0"),
+    /** A stranded run older than this is failed instead of requeued. Blank or 0: the default, 30 days. */
+    RUN_ENGINE_STRANDED_RUN_MAX_AGE_MS: OptionalLimitEnv,
 
     // TTL System settings for automatic run expiration
     RUN_ENGINE_TTL_SYSTEM_DISABLED: BoolEnv.default(false),
@@ -1759,6 +1752,11 @@ const EnvironmentSchema = z
 
     // Infrastructure endpoint only. Modes and organization overrides are polled feature flags.
     RUN_ENGINE_SNAPSHOT_STORE_REDIS_URL: z.string().optional(),
+    // "1" registers the MemoryDB run store on a process with split mode, the snapshot store URL and
+    // both run-ops URLs; anything else leaves it unregistered. Set it on every service at once, with
+    // RUN_REPLICATION_MEMORYDB_ENABLED=1 on the replication processes in the same task revision.
+    // Unsetting it while MemoryDB runs exist leaves them unreachable until it is set again.
+    RUN_ENGINE_MEMORYDB_RUN_STORE_ENABLED: z.string().default("0"),
     // Infrastructure only; the global/org waitpointStoreEnabled flag owns activation.
     RUN_ENGINE_WAITPOINT_STORE_REDIS_URL: z.string().optional(),
     // How long completed waitpoints (and finished runs' waitpoint state) stay in the waitpoint
@@ -1786,6 +1784,12 @@ const EnvironmentSchema = z
       .int()
       .positive()
       .default(4 * 24 * 60 * 60 * 1_000),
+    // How long a run moved to the archive stays readable in the in-memory run store.
+    RUN_ENGINE_ACTIVE_RUN_STORE_OVERLAP_TTL_MS: z.coerce
+      .number()
+      .int()
+      .positive()
+      .default(60 * 60 * 1_000),
     // Background sweep that resolves snapshot units left pending by an interrupted transition
     // (see snapshotRecoveryWorker.server.ts). Inert without RUN_ENGINE_SNAPSHOT_STORE_REDIS_URL.
     // Off unless set to "1": enable it on one background replica. Several replicas with it on are
@@ -2417,6 +2421,8 @@ const EnvironmentSchema = z
 
     // Stable, non-secret input shared by every schedule calculator. Stored phases take precedence.
     SCHEDULE_PHASE_SEED: z.string().min(1).default("trigger.dev-schedule-phase-v1"),
+    // New schedules without an explicit window get a 60-minute spread window.
+    SCHEDULE_DEFAULT_WINDOW_ENABLED: BoolEnv.default(false),
     SCHEDULE_ENGINE_LOG_LEVEL: z.enum(["log", "error", "warn", "info", "debug"]).default("info"),
     SCHEDULE_WORKER_ENABLED: z.string().default(process.env.WORKER_ENABLED ?? "true"),
     SCHEDULE_WORKER_CONCURRENCY_WORKERS: z.coerce.number().int().default(2),
@@ -2666,7 +2672,7 @@ const EnvironmentSchema = z
 
     // Run-ops id mint cutover — per-env, canary-first, OFF by default.
     // Even when on, an env mints run-ops ids only if its per-org runOpsMintKind flag is
-    // "runOpsId" AND isSplitEnabled() is true. Cache mirrors REALTIME_BACKEND_FLAG_CACHE_*.
+    // "runOpsId" AND isSplitEnabled() is true.
     RUN_OPS_MINT_ENABLED: BoolEnv.default(false),
     RUN_OPS_MINT_FLAG_CACHE_TTL_MS: z.coerce.number().int().default(30_000),
     RUN_OPS_MINT_FLAG_CACHE_MAX_ENTRIES: z.coerce.number().int().default(10_000),
@@ -2836,12 +2842,6 @@ const EnvironmentSchema = z
     // Logs list pagination tuning.
     LOGS_LIST_DEFAULT_PAGE_SIZE: z.coerce.number().int().positive().default(50),
     LOGS_LIST_MAX_PAGE_SIZE: z.coerce.number().int().positive().default(100),
-
-    // Query feature flag
-    QUERY_FEATURE_ENABLED: z.string().default("1"),
-
-    // AI features (Prompts, Models, AI Metrics sidebar section)
-    AI_FEATURES_ENABLED: z.string().default("0"),
 
     // Query page ClickHouse limits (for TSQL queries)
     QUERY_CLICKHOUSE_URL: z

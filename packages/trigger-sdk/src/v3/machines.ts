@@ -11,7 +11,7 @@ export type { NamedMachine };
  *
  * @example
  * ```ts
- * import { machine, task } from "@trigger.dev/sdk/preview";
+ * import { machine, task } from "@trigger.dev/sdk";
  *
  * export const codingBox = machine({
  *   id: "coding-box",

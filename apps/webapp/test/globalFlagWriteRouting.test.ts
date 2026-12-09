@@ -101,10 +101,10 @@ describe("the run residency switch's group in the global save routing", () => {
 describe("lockedFlagsInPayload — what the global page refuses", () => {
   it("refuses a locked flag on managed cloud, where the page never offers one", () => {
     const refused = lockedFlagsInPayload(
-      [FEATURE_FLAG.taskEventRepository, FEATURE_FLAG.mollifierEnabled],
+      [FEATURE_FLAG.defaultWorkerInstanceGroupId, FEATURE_FLAG.mollifierEnabled],
       true
     );
-    expect(refused).toEqual([FEATURE_FLAG.taskEventRepository]);
+    expect(refused).toEqual([FEATURE_FLAG.defaultWorkerInstanceGroupId]);
   });
 
   it("refuses the mint-shard pins, which are per-org only", () => {
@@ -122,17 +122,12 @@ describe("lockedFlagsInPayload — what the global page refuses", () => {
     ]);
   });
 
-  // Catches: rejecting the external OIDC global toggle as an org-only flag.
-  it("allows external OIDC to be configured globally", () => {
-    expect(lockedFlagsInPayload([FEATURE_FLAG.externalOidc], true)).toEqual([]);
-  });
-
   it("allows the shard list, because that is the page's ramp lever", () => {
     expect(lockedFlagsInPayload([FEATURE_FLAG.runOpsMintShardSet], true)).toEqual([]);
   });
 
   it("refuses nothing when not managed cloud, where an admin may unlock and edit", () => {
-    expect(lockedFlagsInPayload([FEATURE_FLAG.taskEventRepository], false)).toEqual([]);
+    expect(lockedFlagsInPayload([FEATURE_FLAG.defaultWorkerInstanceGroupId], false)).toEqual([]);
   });
 
   it("refuses nothing for an empty payload", () => {

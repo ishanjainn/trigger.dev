@@ -173,6 +173,99 @@ export function resolveMasterQueueConsumersIntervalMs(
   return state.lastGoodMs;
 }
 
+/** Bounds for a runtime cooloff override, so a bad value can't stop or hammer the sweep. */
+export const MASTER_QUEUE_COOLOFF_OVERRIDE_BOUNDS = {
+  minCountThreshold: 1,
+  maxCountThreshold: 100,
+  minPeriodMs: 1_000,
+  maxPeriodMs: 300_000,
+} as const;
+
+export type MasterQueueCooloffSettings = {
+  countThreshold: number;
+  periodMs: number;
+};
+
+/** A runtime cooloff read: a number overrides that setting, undefined means no override. */
+export type MasterQueueCooloffRead = () =>
+  | { countThreshold?: number; periodMs?: number }
+  | undefined;
+
+export type MasterQueueCooloffState = {
+  /** Each setting's value from the last good read. */
+  lastGoodCountThreshold?: number;
+  lastGoodPeriodMs?: number;
+  onError?: (error: unknown) => void;
+};
+
+function resolveCooloffSetting(
+  override: number | undefined,
+  configured: number,
+  lastGood: number | undefined,
+  min: number,
+  max: number
+): number {
+  if (override === undefined) return configured;
+  if (!Number.isFinite(override)) return lastGood ?? configured;
+  return Math.min(max, Math.max(min, Math.floor(override)));
+}
+
+/**
+ * The cooloff settings for one sweep. Without a read function, or when it returns undefined for a
+ * setting, the configured value is used as given. An override is clamped to the override bounds. A
+ * throw keeps the last good settings and a non-finite value keeps that setting's last good value, so
+ * a bad read can't change the cooloff; before any good read the configured value is used.
+ */
+export function resolveMasterQueueCooloffSettings(
+  configured: MasterQueueCooloffSettings,
+  read: MasterQueueCooloffRead | undefined,
+  state: MasterQueueCooloffState = {}
+): MasterQueueCooloffSettings {
+  if (!read) {
+    return configured;
+  }
+
+  let overrides: ReturnType<MasterQueueCooloffRead>;
+  try {
+    overrides = read();
+  } catch (error) {
+    state.onError?.(error);
+    return {
+      countThreshold: state.lastGoodCountThreshold ?? configured.countThreshold,
+      periodMs: state.lastGoodPeriodMs ?? configured.periodMs,
+    };
+  }
+
+  const bounds = MASTER_QUEUE_COOLOFF_OVERRIDE_BOUNDS;
+  state.lastGoodCountThreshold = resolveCooloffSetting(
+    overrides?.countThreshold,
+    configured.countThreshold,
+    state.lastGoodCountThreshold,
+    bounds.minCountThreshold,
+    bounds.maxCountThreshold
+  );
+  state.lastGoodPeriodMs = resolveCooloffSetting(
+    overrides?.periodMs,
+    configured.periodMs,
+    state.lastGoodPeriodMs,
+    bounds.minPeriodMs,
+    bounds.maxPeriodMs
+  );
+
+  return { countThreshold: state.lastGoodCountThreshold, periodMs: state.lastGoodPeriodMs };
+}
+
+/** What one master queue sweep of a shard did; also written to its span. */
+type MasterQueueShardSweepResult = {
+  /** Queues the sweep called a dequeue script for. */
+  attemptedQueues: number;
+  /** Queues skipped because they were in cooloff. */
+  cooloffSkippedQueues: number;
+  /** Queues this sweep put into cooloff. */
+  cooloffParkedQueues: number;
+  messagesDequeued: number;
+};
+
 /** Counters a dequeue script tallies for its reconcile work; positional on the reply's third slot. */
 type ReconcileCounters = {
   passesGroup: number;
@@ -735,6 +828,10 @@ const QUEUE_GATES_PARK_LUA_HELPERS = queueGatesLuaHelpers(true);
 
 /** Suffix of the gate-parking variant of a script, e.g. acknowledgeMessageGatePark. */
 const GATE_PARK_SUFFIX = "GatePark";
+/** The park-length buckets of the parking dequeue's reply, in its order (see __parkStats). */
+const GATE_PARK_LENGTH_BUCKETS = ["le_1s", "le_5s", "le_15s", "le_30s", "gt_30s"] as const;
+/** Bucket bounds for runqueue.gate.park.backlog; the park rate defaults to 50. */
+const GATE_PARK_BACKLOG_BUCKETS = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
 /** The scripts gate parking changes: every one that releases a gate slot, reconciles or parks. */
 const GATE_PARK_COMMANDS = [
   "enqueueMessage",
@@ -1565,6 +1662,13 @@ export type RunQueueOptions = {
   masterQueueConsumersIntervalFallbackMs?: number;
   masterQueueCooloffPeriodMs?: number;
   masterQueueCooloffCountThreshold?: number;
+  /**
+   * Read once at the start of every sweep, so the cooloff can change without a restart: a number
+   * overrides masterQueueCooloffCountThreshold or masterQueueCooloffPeriodMs, clamped to
+   * MASTER_QUEUE_COOLOFF_OVERRIDE_BOUNDS; undefined uses the configured value. A throw or a
+   * non-finite value keeps the last good setting.
+   */
+  masterQueueCooloffOverrides?: MasterQueueCooloffRead;
   masterQueueConsumerDequeueCount?: number;
   processWorkerQueueDebounceMs?: number;
   /**
@@ -1831,6 +1935,9 @@ export class RunQueue {
   /** Each script's base text, so the parking pass defines only the scripts parking changes. */
   #baseScripts = new Map<string, string>();
   private _gateSkipAheadExhausted: Counter;
+  private _gateParkBlocks: Counter;
+  private _gateParkLength: Counter;
+  private _gateParkBacklog: Histogram;
   private _dequeueScriptDuration: Histogram;
   private _scriptMetrics: RunQueueScriptMetrics;
   private _reconcilePasses: Counter;
@@ -1915,6 +2022,25 @@ export class RunQueue {
         "Dequeue calls that used up their whole read stepping over gate-blocked sub-queues, with more sub-queues still due",
       unit: "calls",
       valueType: ValueType.INT,
+    });
+    this._gateParkBlocks = this._meter.createCounter("runqueue.gate.park.blocks", {
+      description:
+        "Gate-blocked sub-queues a parking dequeue handled, by outcome: parked (waits on its pool), retried_below_rate (fewer waiting than the park rate, back in 1s with no waiter) or retried_no_pool (no pool to wait on, back in 1s)",
+      unit: "sub-queues",
+      valueType: ValueType.INT,
+    });
+    this._gateParkLength = this._meter.createCounter("runqueue.gate.park.length", {
+      description:
+        "Parks by length after the longest-park and TTL clamps: le_1s, le_5s, le_15s, le_30s or gt_30s",
+      unit: "parks",
+      valueType: ValueType.INT,
+    });
+    this._gateParkBacklog = this._meter.createHistogram("runqueue.gate.park.backlog", {
+      description:
+        "The count a parking dequeue sizes parks by, once per call that met a full pool with one to wait on: the queue's sub-queues not yet due plus those the call read and had not yet handled (runnable ones and one read-ahead included), so an upper bound on its blocked backlog",
+      unit: "sub-queues",
+      valueType: ValueType.INT,
+      advice: { explicitBucketBoundaries: GATE_PARK_BACKLOG_BUCKETS },
     });
     this._reconcilePasses = this._meter.createCounter("runqueue.reconcile.passes", {
       description: "Reconcile passes over saturated concurrency sets, by set kind",
@@ -3030,6 +3156,7 @@ export class RunQueue {
     resetAttemptCount = false,
     skipDequeueProcessing = false,
     workerQueue,
+    restartWait = false,
   }: {
     orgId: string;
     messageId: string;
@@ -3044,6 +3171,11 @@ export class RunQueue {
     skipDequeueProcessing?: boolean;
     /** Fresh attempts override the destination; omit for checkpoint redelivery. */
     workerQueue?: string;
+    /**
+     * Count the run's queue wait from this requeue, not from when it was first queued. For a run
+     * requeued after being lost, so the time it was lost isn't reported as queue wait.
+     */
+    restartWait?: boolean;
   }) {
     return this.#trace(
       "nackMessage",
@@ -3086,6 +3218,10 @@ export class RunQueue {
         }
 
         delete message.ttlExpiresAt;
+
+        if (restartWait) {
+          message.eligibleAtMs = retryAt ?? Date.now();
+        }
 
         if (!skipDequeueProcessing) {
           // For CK queues, use wildcard dedup so all CKs share one worker queue processing job
@@ -3460,6 +3596,33 @@ export class RunQueue {
     );
   }
 
+  // Shared by every shard's consumer, so one good read covers them all.
+  #masterQueueCooloffState?: MasterQueueCooloffState;
+
+  #masterQueueCooloffSettings(): MasterQueueCooloffSettings {
+    this.#masterQueueCooloffState ??= {
+      onError: (error) =>
+        this.logger.error("Failed to read the master queue cooloff overrides", {
+          error,
+          service: this.name,
+        }),
+    };
+
+    return resolveMasterQueueCooloffSettings(
+      {
+        // Don't let the cooloff count be less than 1.
+        countThreshold: Math.max(
+          1,
+          this.options.masterQueueCooloffCountThreshold ??
+            MASTER_QUEUE_DEFAULTS.cooloffCountThreshold
+        ),
+        periodMs: this.options.masterQueueCooloffPeriodMs ?? MASTER_QUEUE_DEFAULTS.cooloffPeriodMs,
+      },
+      this.options.masterQueueCooloffOverrides,
+      this.#masterQueueCooloffState
+    );
+  }
+
   async #startMasterQueueConsumer(shard: number) {
     let lastProcessedAt = Date.now();
     let processedCount = 0;
@@ -3808,18 +3971,28 @@ export class RunQueue {
           consumerId
         );
 
+        // Read once per sweep, so every queue in it uses the same settings.
+        const { countThreshold: cooloffCountThreshold, periodMs: cooloffPeriodMs } =
+          this.#masterQueueCooloffSettings();
+
         span.setAttribute("master_queue_key", masterQueueKey);
         span.setAttribute("environment_count", envQueues.length);
         span.setAttribute("max_count", maxCount);
+        span.setAttribute("cooloff_count_threshold", cooloffCountThreshold);
+        span.setAttribute("cooloff_period_ms", cooloffPeriodMs);
+
+        const result: MasterQueueShardSweepResult = {
+          attemptedQueues: 0,
+          cooloffSkippedQueues: 0,
+          cooloffParkedQueues: 0,
+          messagesDequeued: 0,
+        };
 
         if (envQueues.length === 0) {
-          return [];
+          return result;
         }
 
         let attemptedEnvs = 0;
-        let attemptedQueues = 0;
-        let messagesDequeued = 0;
-        let cooloffPeriodCount = 0;
 
         for (const env of envQueues) {
           attemptedEnvs++;
@@ -3832,7 +4005,7 @@ export class RunQueue {
 
             if (cooloffState._tag === "cooloff") {
               if (cooloffState.cooloffExpiresAt > Date.now()) {
-                cooloffPeriodCount++;
+                result.cooloffSkippedQueues++;
                 continue;
               } else {
                 this._queueCooloffStates.delete(queue);
@@ -3841,7 +4014,7 @@ export class RunQueue {
               }
             }
 
-            attemptedQueues++;
+            result.attemptedQueues++;
 
             // Attempt to dequeue from this queue
             // Dispatch CK wildcard queues to the CK-aware dequeue path
@@ -3878,12 +4051,6 @@ export class RunQueue {
 
             if (messages.length === 0) {
               if (cooloffState._tag === "normal") {
-                const cooloffCountThreshold = Math.max(
-                  1,
-                  this.options.masterQueueCooloffCountThreshold ??
-                    MASTER_QUEUE_DEFAULTS.cooloffCountThreshold
-                ); // Don't let the cooloff count be less than 1
-
                 // Count this empty result first, so a threshold of N parks after N empty results.
                 const consecutiveFailures = cooloffState.consecutiveFailures + 1;
 
@@ -3900,20 +4067,14 @@ export class RunQueue {
                     cooloffState,
                     cooloffCountThreshold,
                     consecutiveFailures,
-                    cooloffExpiresAt: new Date(
-                      Date.now() +
-                        (this.options.masterQueueCooloffPeriodMs ??
-                          MASTER_QUEUE_DEFAULTS.cooloffPeriodMs)
-                    ),
+                    cooloffExpiresAt: new Date(Date.now() + cooloffPeriodMs),
                   });
 
                   this._queueCooloffStates.set(queue, {
                     _tag: "cooloff",
-                    cooloffExpiresAt:
-                      Date.now() +
-                      (this.options.masterQueueCooloffPeriodMs ??
-                        MASTER_QUEUE_DEFAULTS.cooloffPeriodMs),
+                    cooloffExpiresAt: Date.now() + cooloffPeriodMs,
                   });
+                  result.cooloffParkedQueues++;
                 } else {
                   this._queueCooloffStates.set(queue, {
                     _tag: "normal",
@@ -3925,15 +4086,19 @@ export class RunQueue {
               continue;
             }
 
-            messagesDequeued += messages.length;
+            result.messagesDequeued += messages.length;
 
             this.#logWorkerQueuePushes(messages);
           }
         }
 
         span.setAttribute("attempted_envs", attemptedEnvs);
-        span.setAttribute("attempted_queues", attemptedQueues);
-        span.setAttribute("messages_dequeued", messagesDequeued);
+        span.setAttribute("attempted_queues", result.attemptedQueues);
+        span.setAttribute("messages_dequeued", result.messagesDequeued);
+        span.setAttribute("cooloff_skipped_queues", result.cooloffSkippedQueues);
+        span.setAttribute("cooloff_parked_queues", result.cooloffParkedQueues);
+
+        return result;
       },
       {
         kind: SpanKind.CONSUMER,
@@ -4042,6 +4207,36 @@ export class RunQueue {
   #queueMetricsGaugeArg(): string {
     // Gauge gate ARGV: enabled AND sampled-in (sampling applies to the gauge, not counters).
     return this.options.queueMetrics?.sampledSync() ? "1" : "0";
+  }
+
+  /**
+   * Records a parking dequeue's blocks (the reply's sixth slot, absent when it handled none):
+   * [parked, retried below the rate, retried with no pool, backlog or -1, longest park ms,
+   * then parks per GATE_PARK_LENGTH_BUCKETS]. Per-queue detail goes on the span only.
+   */
+  #recordGateParks(span: Span, stats: number[] | undefined): void {
+    if (!stats) return;
+    const value = (i: number) => Number(stats[i]) || 0;
+    const outcomes = [
+      ["parked", value(0)],
+      ["retried_below_rate", value(1)],
+      ["retried_no_pool", value(2)],
+    ] as const;
+    for (const [outcome, count] of outcomes) {
+      if (count <= 0) continue;
+      span.setAttribute(`gate_park_${outcome}`, count);
+      this._gateParkBlocks.add(count, { outcome });
+    }
+    const backlog = Number(stats[3]);
+    if (Number.isFinite(backlog) && backlog >= 0) {
+      span.setAttribute("gate_park_backlog", backlog);
+      this._gateParkBacklog.record(backlog);
+    }
+    if (value(0) > 0) span.setAttribute("gate_park_max_ms", value(4));
+    GATE_PARK_LENGTH_BUCKETS.forEach((bucket, i) => {
+      const count = value(5 + i);
+      if (count > 0) this._gateParkLength.add(count, { bucket });
+    });
   }
 
   // Gauge returned on a script reply as a flat [ql, cc, lim, eql, ec, elim, thr] array,
@@ -4665,13 +4860,14 @@ export class RunQueue {
         ...argsTail
       );
 
-      /** Reply is [flatMessages|null, gauge|null, reconcile|null, skipAheadExhausted?]; the CK aggregate gauge rides here. */
+      /** Reply is [flatMessages|null, gauge|null, reconcile|null, skipAheadExhausted?, workerQueuePushFailures?, parks?]; the CK aggregate gauge rides here. */
       this.#recordDequeueScript(span, "ck", ckWildcardQueue, scriptStartedAt, reply?.[2]);
       this.#recordWorkerQueuePushFailures(span, ckWildcardQueue, reply?.[4]);
       if (Number(reply?.[3]) === 1) {
         span.setAttribute("gate_skip_ahead_exhausted", true);
         this._gateSkipAheadExhausted.add(1);
       }
+      this.#recordGateParks(span, reply?.[5]);
       const gauge = reply?.[1] ?? null;
       if (gauge) this.#emitGauge(ckWildcardQueue, gauge);
       const result = reply?.[0] ?? null;
@@ -6566,9 +6762,14 @@ local parkRate, parkMaxMs = tonumber(ARGV[17]), tonumber(ARGV[18])
 local parkedCount = nil
 local poolBusy = {}
 local envMarked = {}
+-- This call's blocks, for the run queue's park metrics. Rides the reply's sixth slot when it
+-- handled any: {parked, retried below the rate, retried with no pool to wait on, parkedCount
+-- (-1 when not counted), longest park ms, then parks of <=1s, <=5s, <=15s, <=30s, longer}.
+local __parkStats = {0, 0, 0, -1, 0, 0, 0, 0, 0, 0}
 local function __park(candidate, ckQueueName, messageScore, dueUnread)
   if not __parkPool then
     redis.call('ZADD', ckIndexKey, currentTime + 1000, ckQueueName)
+    __parkStats[3] = __parkStats[3] + 1
     return
   end
   if parkedCount == nil then
@@ -6578,6 +6779,7 @@ local function __park(candidate, ckQueueName, messageScore, dueUnread)
     -- by the ZCOUNT once a backoff or park moved them into the future, so are left out here.
     -- Counting runnable ones too only errs towards parking.
     parkedCount = redis.call('ZCOUNT', ckIndexKey, '(' .. currentTime, '+inf') + dueUnread
+    __parkStats[4] = parkedCount
   end
   local belowRate = parkedCount < parkRate
   local busyKey = __parkBusyKey(__parkPool)
@@ -6592,6 +6794,7 @@ local function __park(candidate, ckQueueName, messageScore, dueUnread)
       local retryAt = currentTime + 1000
       if type(__parkTtl) == 'number' and __parkTtl > 0 and __parkTtl < retryAt then retryAt = __parkTtl end
       redis.call('ZADD', ckIndexKey, retryAt, ckQueueName)
+      __parkStats[2] = __parkStats[2] + 1
       return
     end
   elseif poolBusy[busyKey] == nil then
@@ -6618,6 +6821,13 @@ local function __park(candidate, ckQueueName, messageScore, dueUnread)
   local parkUntil = currentTime + parkMs
   if type(__parkTtl) == 'number' and __parkTtl > 0 and __parkTtl < parkUntil then parkUntil = __parkTtl end
   redis.call('ZADD', ckIndexKey, parkUntil, ckQueueName)
+  __parkStats[1] = __parkStats[1] + 1
+  local parkedMs = parkUntil - currentTime
+  if parkedMs > __parkStats[5] then __parkStats[5] = parkedMs end
+  local bucket = 10
+  if parkedMs <= 1000 then bucket = 6 elseif parkedMs <= 5000 then bucket = 7
+  elseif parkedMs <= 15000 then bucket = 8 elseif parkedMs <= 30000 then bucket = 9 end
+  __parkStats[bucket] = __parkStats[bucket] + 1
   local q = string.find(ckQueueName, ':queue:', 1, true)
   if q then
     local waitersKey = __waitersKey(__parkPool)
@@ -6665,7 +6875,17 @@ do
     reply[5] = __wqPushFailuresReply()
     return reply
   end
-end
+end${parkLua(`
+do
+  local __qmret_sampled = __qmret
+  __qmret = function(r)
+    local reply = __qmret_sampled(r)
+    if __parkStats[1] + __parkStats[2] + __parkStats[3] > 0 then
+      reply[6] = __parkStats
+    end
+    return reply
+  end
+end`)}
 
 local function decrLengthCounter()
   if tonumber(redis.call('GET', lengthCounterKey) or '0') > 0 then
@@ -8166,7 +8386,14 @@ declare module "@internal/redis" {
         | [metricsEnabled: string]
         | [gateParkRate: string, gateParkMaxMs: string, metricsEnabled: string]
     ): Result<
-      [string[] | null, number[] | null, number[] | null, number?, ([number, string] | null)?],
+      [
+        string[] | null,
+        number[] | null,
+        number[] | null,
+        number?,
+        ([number, string] | null)?,
+        number[]?,
+      ],
       Context
     >;
 
