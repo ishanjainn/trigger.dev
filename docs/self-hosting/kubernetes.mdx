@@ -342,6 +342,10 @@ redis:
       enabled: true
 ```
 
+<Note>
+  Any Redis-compatible server can serve as the external Redis. Dragonfly v2.1.0 ran the run queue and `@trigger.dev/redis-worker` test suites against it once started with `--default_lua_flags=allow-undeclared-keys`, which the run queue's Lua scripts need. It was not tested with webhooks, which need a Redis cluster, or with a full webapp deployment.
+</Note>
+
 #### ClickHouse
 
 Migration from the old Bitnami subchart to the official `clickhouse/clickhouse-server` image is automatic - a normal upgrade moves you across with no manual step. The one exception: if you pinned `clickhouse.image` to a Bitnami tag, switch it to an official `clickhouse/clickhouse-server` tag first, since Bitnami tags don't exist in the official repository.
